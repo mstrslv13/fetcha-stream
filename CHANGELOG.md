@@ -6,12 +6,12 @@ All notable changes to Fetcha Stream will be documented in this file.
 
 ### Added
 - One engine layer for yt-dlp, Deno and ffmpeg. The status bar, Preferences > Engine and setup show version, origin, location, progress and recent changes.
-- Fetcha downloads yt-dlp and Deno from their official releases, checks the SHA-256 checksum, test-runs them, and uses the newest working copy on the Mac.
+- Fetcha downloads yt-dlp and Deno from their official releases and ffmpeg from Martin Riedl's builds, checks the SHA-256 checksum (and, for ffmpeg, the publisher's Apple signature), test-runs them, and uses the newest working copy on the Mac.
 - Several links can be pasted at once, and links can be dropped on the window.
 - Quality and Audio Only are chosen beside the link field.
 
 ### Changed
-- Setup is a single page and no longer installs Homebrew or asks for an administrator password.
+- Homebrew is no longer needed. Setup is a single page and no longer installs it or asks for an administrator password.
 - The window opens with only the link field and the queue. History and details have visible buttons.
 - Copying is noticed within half a second. On macOS 15.4 and later, Fetcha asks macOS whether the clipboard looks like a link before reading it.
 - A link is looked up with one yt-dlp call instead of two or three.

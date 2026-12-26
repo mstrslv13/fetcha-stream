@@ -28,9 +28,9 @@ Whether you're saving tutorials for offline viewing, archiving content, or build
 
 ### The engine
 - **Visible** - The bottom bar shows which yt-dlp is in use and whether anything needs attention. Click it for versions, sources and file locations.
-- **Current** - Fetcha checks daily and installs yt-dlp and Deno updates itself. Both settings can be turned off in Preferences > Engine.
+- **Current** - Fetcha checks daily and installs updates to yt-dlp, Deno and ffmpeg itself. Both settings can be turned off in Preferences > Engine.
 - **Checked** - Each download is compared with the publisher's SHA-256 checksum and test-run before it is used. If it fails, the previous copy stays in use.
-- **Separate** - Fetcha keeps its copies in `~/Library/Application Support/fetcha.stream/engine`. It uses the newest working copy on the Mac, and changes Homebrew's packages only when you press Install or Update.
+- **Separate** - Fetcha keeps its copies in `~/Library/Application Support/fetcha.stream/engine`. It uses the newest working copy on the Mac and never changes copies installed by Homebrew.
 
 ## Installation
 
@@ -48,7 +48,7 @@ Setup is one page. It lists the three tools Fetcha uses, installs whatever is mi
 | --- | --- | --- |
 | yt-dlp | Finds and downloads the media | yt-dlp's GitHub releases |
 | Deno | YouTube support in yt-dlp | Deno's GitHub releases |
-| ffmpeg | Merges video and audio, converts files | Homebrew, which must already be installed |
+| ffmpeg | Merges video and audio, converts files | [Martin Riedl's signed Mac builds](https://ffmpeg.martin-riedl.de), because the ffmpeg project publishes only source code |
 
 ## Building from Source
 
@@ -116,10 +116,7 @@ Supported browsers:
 Fetcha shows the reason yt-dlp gave. Open Preferences > Engine first and press Check Now, because an outdated yt-dlp or a missing Deno is a common cause.
 
 ### Video and audio are not merged
-ffmpeg is missing. Install it from Preferences > Engine, or run:
-```bash
-brew install ffmpeg
-```
+ffmpeg is missing. Install it from Preferences > Engine.
 
 ### App won't open
 Right-click the app and select "Open", then click "Open" in the dialog.

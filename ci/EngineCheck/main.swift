@@ -19,23 +19,30 @@ check(EngineTool.ffmpeg.parseVersion("ffmpeg version 8.0 Copyright (c) 2000-2025
 let hash = String(repeating: "a", count: 64)
 check(EngineInstaller.checksum(for: "yt-dlp_macos", in: "\(hash)  yt-dlp_macos.zip") == nil, "checksum needs the exact name")
 check(EngineInstaller.checksum(for: "yt-dlp_macos.zip", in: "\(hash)  yt-dlp_macos.zip\n") == hash, "checksum found")
-check(EngineInstaller.parseHomebrewOutdated(#"{"formulae":[{"name":"ffmpeg","current_version":"9.0"}],"casks":[]}"#) == ["ffmpeg": "9.0"], "Homebrew report")
+check(EngineTool.ffmpeg.parseVersion("ffmpeg version 9.1-https://www.martin-riedl.de Copyright") == "9.1", "ffmpeg version without the builder's name")
+check(EngineInstaller.ffmpegVersion(inBuild: "1795207104_9.1") == "9.1", "ffmpeg build name")
+check(EngineInstaller.ffmpegVersion(inBuild: "1797088830_N-129895-g2e35c08f41") == nil, "ffmpeg snapshots are refused")
 
 check(LinkFinder.links(in: "see https://a.example/x;y and youtu.be/abc https://a.example/x;y").count == 2, "links found once each")
 check(LinkFinder.links(in: "nothing here").isEmpty, "plain text has no links")
 
-for tool in [EngineTool.ytdlp, .deno] {
-    guard let release = try await EngineInstaller.latestRelease(of: tool) else { fatalError("no release") }
+for tool in EngineTool.allCases {
+    let release = try await EngineInstaller.latestRelease(of: tool)
     let installed = try await EngineInstaller.install(release) { _ in }
     check(installed.version == release.version, "\(tool.name) \(release.version) installed and runs")
     let best = EngineLocator.best(tool)
     check(best.map { !EngineVersion.isNewer(release.version, than: $0.version) } ?? false, "\(tool.name) in use: \(best?.version ?? "none") from \(best?.origin.rawValue ?? "-")")
 }
 
-if EngineInstaller.brewPath != nil {
-    let update = try EngineInstaller.homebrewUpdate(for: .ffmpeg)
-    print("     Homebrew ffmpeg update: \(update ?? "none")")
-}
+let ffmpeg = EngineLocator.managedExecutables(.ffmpeg)[0]
+check(FileManager.default.isExecutableFile(atPath: ffmpeg.deletingLastPathComponent().appendingPathComponent("ffprobe").path), "ffprobe is beside ffmpeg")
+check(EngineInstaller.isSigned(ffmpeg, byTeam: "KU3N25YGLU"), "ffmpeg has its publisher's signature")
+check(!EngineInstaller.isSigned(ffmpeg, byTeam: "AAAAAAAAAA"), "another team's signature is refused")
+let tampered = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+var bytes = try Data(contentsOf: ffmpeg)
+bytes[bytes.count / 2] ^= 0xFF
+try bytes.write(to: tampered)
+check(!EngineInstaller.isSigned(tampered, byTeam: "KU3N25YGLU"), "an altered ffmpeg is refused")
 
 let ytdlp = EngineLocator.best(.ytdlp)!, deno = EngineLocator.best(.deno)!
 let environment = EngineLocator.environment(prepending: [(deno.path as NSString).deletingLastPathComponent])

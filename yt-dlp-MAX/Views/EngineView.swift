@@ -128,7 +128,7 @@ struct EnginePreferencesView: View {
         VStack(alignment: .leading, spacing: 20) {
             Text("Engine").font(.title).fontWeight(.bold)
 
-            Text("Sites change often, so downloads only keep working while these tools are current. Fetcha uses the newest working copy on this Mac. It keeps its own copies separate and never changes ones you installed yourself unless you press Update.")
+            Text("Sites change often, so downloads only keep working while these tools are current. Fetcha uses the newest working copy on this Mac. It keeps its own copies in a separate folder and never changes ones you installed yourself.")
                 .font(.callout)
                 .foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -155,7 +155,7 @@ struct EnginePreferencesView: View {
 
             VStack(alignment: .leading, spacing: 8) {
                 Toggle("Check for updates every day", isOn: $preferences.autoUpdateCheck)
-                Toggle("Install yt-dlp and Deno updates automatically", isOn: $preferences.autoInstallUpdates)
+                Toggle("Install updates automatically", isOn: $preferences.autoInstallUpdates)
                     .disabled(!preferences.autoUpdateCheck)
                 Toggle("Notify me when something changes", isOn: $preferences.notifyUpdates)
             }

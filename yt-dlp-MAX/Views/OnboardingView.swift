@@ -18,7 +18,7 @@ struct OnboardingView: View {
                 }
             }
 
-            Text("Fetcha relies on three free tools. It downloads yt-dlp and Deno from their official GitHub releases, checks them against the published checksums, and keeps them in its own folder. No administrator password is needed.")
+            Text("Fetcha relies on three free tools. It downloads yt-dlp and Deno from their official releases and ffmpeg from Martin Riedl's signed Mac builds, checks them, and keeps them in its own folder. No administrator password is needed.")
                 .font(.callout)
                 .foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

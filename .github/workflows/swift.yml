@@ -45,6 +45,22 @@ jobs:
         "$RUNNER_TEMP/engine-check" http://127.0.0.1:8765/clip.mp4 \
           "$(shasum -a 256 "$RUNNER_TEMP/www/clip.mp4" | cut -d' ' -f1)"
 
+        # Separate video and audio, as YouTube serves them, merged with the installed ffmpeg
+        engine="$HOME/Library/Application Support/fetcha.stream/engine"
+        ffmpeg=$(ls -d "$engine"/ffmpeg/*/ffmpeg)
+        ytdlp=$(ls "$engine"/yt-dlp/*/yt-dlp_macos)
+        cd "$RUNNER_TEMP/www"
+        "$ffmpeg" -v error -f lavfi -i testsrc=d=6:s=640x360 -f lavfi -i sine=d=6 \
+          -c:v libx264 -pix_fmt yuv420p -c:a aac -f dash stream.mpd
+        PATH=/usr/bin:/bin "$ytdlp" -f 'bestvideo*+bestaudio/best' --merge-output-format mp4 \
+          --ffmpeg-location "$ffmpeg" -o "$RUNNER_TEMP/merged.%(ext)s" http://127.0.0.1:8765/stream.mpd
+        PATH=/usr/bin:/bin "$ytdlp" -x --audio-format mp3 \
+          --ffmpeg-location "$ffmpeg" -o "$RUNNER_TEMP/sound.%(ext)s" http://127.0.0.1:8765/stream.mpd
+        probe="$(dirname "$ffmpeg")/ffprobe"
+        test "$("$probe" -v error -show_entries stream=codec_type -of csv=p=0 "$RUNNER_TEMP/merged.mp4" | sort | xargs)" = "audio video"
+        test "$("$probe" -v error -show_entries stream=codec_name -of csv=p=0 "$RUNNER_TEMP/sound.mp3" | xargs)" = "mp3"
+        echo "ok   merged video with audio and extracted an MP3"
+
     - name: Launch the app
       run: |
         defaults write com.github.mstrslv13.fetcha-stream HasCompletedOnboarding -bool true

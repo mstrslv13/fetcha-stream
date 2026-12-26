@@ -2,8 +2,8 @@
 //  EngineTool.swift
 //
 //  The command-line tools Fetcha depends on, and what is known about each copy.
-//  Everything in EngineTool, EngineLocator and EngineInstaller depends on Foundation only,
-//  so CI can compile and exercise it on its own (see ci/EngineCheck).
+//  EngineTool, EngineLocator and EngineInstaller use system frameworks only and nothing
+//  else from the app, so CI can compile and exercise it on its own (see ci/EngineCheck).
 //
 
 import Foundation
@@ -15,7 +15,7 @@ enum EngineTool: String, CaseIterable, Identifiable, Codable, Sendable {
 
     var id: String { rawValue }
 
-    /// Name of the executable, which is also the Homebrew formula name.
+    /// Name of the executable.
     var name: String { rawValue }
 
     var purpose: String {
@@ -37,7 +37,10 @@ enum EngineTool: String, CaseIterable, Identifiable, Codable, Sendable {
         switch self {
         case .ytdlp: return words.first
         case .deno: return words.count > 1 && words[0] == "deno" ? words[1] : nil
-        case .ffmpeg: return words.count > 2 && words[1] == "version" ? words[2] : nil
+        case .ffmpeg:
+            guard words.count > 2, words[1] == "version" else { return nil }
+            // Builders append their name, as in "9.1-https://www.martin-riedl.de"
+            return words[2].first?.isNumber == true ? String(words[2].prefix { $0 != "-" }) : words[2]
         }
     }
 }

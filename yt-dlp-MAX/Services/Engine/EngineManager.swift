@@ -18,7 +18,6 @@ final class EngineManager: ObservableObject {
         case downloading(Double)
         case verifying
         case testing
-        case homebrew
         case failed(String)
 
         var isBusy: Bool {
@@ -99,7 +98,6 @@ final class EngineManager: ObservableObject {
         case .downloading(let fraction): return "downloading, \(Int(fraction * 100))%"
         case .verifying: return "verifying the download…"
         case .testing: return "making sure it runs…"
-        case .homebrew: return "Homebrew is working…"
         case .failed(let reason): return reason
         }
     }
@@ -130,8 +128,8 @@ final class EngineManager: ObservableObject {
         }
     }
 
-    /// Fetcha acts alone only on tools it distributes itself, and never overrides a copy the
-    /// user picked. Homebrew's packages belong to the user.
+    /// Fetcha never overrides a copy the user picked. Copies installed by Homebrew and others
+    /// are left as they are; a newer one is added in Fetcha's own folder and used instead.
     private func canInstallAutomatically(_ tool: EngineTool) -> Bool {
         guard releases[tool] != nil, let status = status[tool], !status.phase.isBusy else { return false }
         if status.installation?.origin == .chosen { return false }
@@ -158,15 +156,10 @@ final class EngineManager: ObservableObject {
         for tool in EngineTool.allCases where !(status[tool]?.phase.isBusy ?? false) {
             status[tool]?.phase = .checking
             do {
-                if let release = try await EngineInstaller.latestRelease(of: tool) {
-                    releases[tool] = release
-                    status[tool]?.notesURL = release.notesURL
-                    updateNewVersion(for: tool)
-                } else if status[tool]?.installation?.origin == .homebrew {
-                    status[tool]?.newVersion = try await Task.detached {
-                        try EngineInstaller.homebrewUpdate(for: tool)
-                    }.value
-                }
+                let release = try await EngineInstaller.latestRelease(of: tool)
+                releases[tool] = release
+                status[tool]?.notesURL = release.notesURL
+                updateNewVersion(for: tool)
                 status[tool]?.phase = .idle
             } catch {
                 status[tool]?.phase = .failed(error.localizedDescription)
@@ -203,17 +196,15 @@ final class EngineManager: ObservableObject {
         // Busy from the first moment, so progress is shown and a second click does nothing
         status[tool]?.phase = .checking
         do {
-            if releases[tool] == nil {
-                releases[tool] = try await EngineInstaller.latestRelease(of: tool)
-            }
-            if let release = releases[tool] {
-                _ = try await EngineInstaller.install(release) { step in
-                    Task { @MainActor in EngineManager.shared.show(step, for: tool) }
-                }
+            let release: EngineRelease
+            if let known = releases[tool] {
+                release = known
             } else {
-                status[tool]?.phase = .homebrew
-                let upgrade = before.installation?.origin == .homebrew
-                try await Task.detached { try EngineInstaller.homebrewInstall(tool, upgrade: upgrade) }.value
+                release = try await EngineInstaller.latestRelease(of: tool)
+                releases[tool] = release
+            }
+            _ = try await EngineInstaller.install(release) { step in
+                Task { @MainActor in EngineManager.shared.show(step, for: tool) }
             }
         } catch {
             status[tool]?.phase = .failed(error.localizedDescription)
