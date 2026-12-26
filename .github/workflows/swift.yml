@@ -13,8 +13,16 @@ on:
 
 jobs:
   build:
+    name: ${{ matrix.name }}
+    # Deno and ffmpeg are different downloads on Intel and Apple silicon, so both are tested.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: build, runner: macos-latest }
+          - { name: build-intel, runner: macos-26-intel }
 
-    runs-on: macos-latest
+    runs-on: ${{ matrix.runner }}
 
     steps:
     - uses: actions/checkout@v4
@@ -81,6 +89,6 @@ jobs:
     - uses: actions/upload-artifact@v4
       if: always()
       with:
-        name: screenshots
+        name: screenshots-${{ matrix.name }}
         path: ${{ runner.temp }}/*.png
         if-no-files-found: ignore
