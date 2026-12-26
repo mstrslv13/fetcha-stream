@@ -23,6 +23,7 @@ enum EngineError: LocalizedError {
     case unpackFailed(String)
     case doesNotRun(String)
     case homebrew(String)
+    case homebrewMissing(String)
 
     var errorDescription: String? {
         switch self {
@@ -32,6 +33,7 @@ enum EngineError: LocalizedError {
         case .unpackFailed(let detail): return "The download could not be unpacked. \(detail)"
         case .doesNotRun(let name): return "The new \(name) would not start, so the previous copy is still in use."
         case .homebrew(let detail): return "Homebrew reported a problem. \(detail)"
+        case .homebrewMissing(let name): return "Fetcha installs \(name) through Homebrew, which is not on this Mac. Get Homebrew from brew.sh, or choose a copy of \(name) in Preferences > Engine. Fetcha works without it, at lower quality on some sites."
         }
     }
 }
@@ -192,7 +194,7 @@ enum EngineInstaller {
 
     /// Runs `brew upgrade` or `brew install`, whichever applies.
     static func homebrewInstall(_ tool: EngineTool, upgrade: Bool) throws {
-        guard let brewPath else { throw EngineError.homebrew("Homebrew is not installed.") }
+        guard let brewPath else { throw EngineError.homebrewMissing(tool.name) }
         let result = try EngineLocator.run(brewPath, [upgrade ? "upgrade" : "install", tool.name], timeout: 1800)
         guard result.status == 0 else { throw EngineError.homebrew(lastLine(of: result.error)) }
     }
