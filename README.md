@@ -6,7 +6,7 @@ Fetch streaming media as easy as CMD+C! Simple, modern and powerful. Download st
 
 ![macOS](https://img.shields.io/badge/macOS-14.6%2B-blue)
 ![Swift](https://img.shields.io/badge/Swift-5.0-orange)
-![Version](https://img.shields.io/badge/version-1.3.0-green)
+![Version](https://img.shields.io/badge/version-1.4.0-green)
 ![License](https://img.shields.io/badge/license-Commercial-red)
 
 Built with Swift and SwiftUI, Fetcha provides a beautiful native interface for yt-dlp with browser cookie support and advanced features.  The app follows the VLC model: simple for beginners, powerful when needed.

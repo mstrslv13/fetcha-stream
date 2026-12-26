@@ -2,7 +2,7 @@
 
 All notable changes to Fetcha Stream will be documented in this file.
 
-## [Unreleased]
+## [1.4.0] - Unreleased
 
 ### Added
 - One engine layer for yt-dlp, Deno and ffmpeg. The status bar, Preferences > Engine and setup show version, origin, location, progress and recent changes.
