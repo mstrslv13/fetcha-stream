@@ -349,8 +349,8 @@ struct QueueItemRow: View {
             
             Divider()
             
-            // Change Format (only for waiting items)
-            if item.status == .waiting {
+            // Change Format (needs the list of formats, which playlist entries do not have)
+            if item.status == .waiting || item.status == .failed, item.videoInfo.formats?.isEmpty == false {
                 Button(action: {
                     showingFormatPicker = true
                 }) {
@@ -381,17 +381,6 @@ struct QueueItemRow: View {
                     queue.retryDownload(item)
                 }) {
                     Label("Retry Download", systemImage: "arrow.clockwise")
-                }
-                
-                // If format error, show option to select different format
-                if let error = item.errorMessage, 
-                   (error.contains("format") || error.contains("Format") || 
-                    error.contains("manual selection required")) {
-                    Button(action: {
-                        showingFormatError = true
-                    }) {
-                        Label("Select Different Format", systemImage: "slider.horizontal.3")
-                    }
                 }
             }
             
@@ -469,7 +458,7 @@ struct QueueItemRow: View {
             }
         }
         .sheet(isPresented: $showingFormatPicker) {
-            FormatPickerSheet(item: item)
+            FormatPickerSheet(item: item, queue: queue)
         }
     }
 }
@@ -477,6 +466,7 @@ struct QueueItemRow: View {
 // Format picker sheet for changing video format
 struct FormatPickerSheet: View {
     let item: QueueDownloadTask
+    let queue: DownloadQueue
     @Environment(\.dismiss) var dismiss
     @ObservedObject private var themeManager = ThemeManager.shared
     @State private var selectedFormat: VideoFormat?
@@ -551,6 +541,8 @@ struct FormatPickerSheet: View {
                 Button("Apply") {
                     if let format = selectedFormat {
                         item.format = format
+                        // For a failed download, choosing a format means trying again
+                        queue.retryWithFormat(item, format: format)
                     }
                     dismiss()
                 }

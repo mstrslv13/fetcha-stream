@@ -64,6 +64,13 @@ class DownloadQueue: ObservableObject {
                 }
             }
             .store(in: &cancellables)
+
+        // yt-dlp would otherwise carry on unseen after Fetcha quits
+        NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)
+            .sink { [weak self] _ in
+                MainActor.assumeIsolated { self?.items.forEach { $0.downloadTask?.process?.terminate() } }
+            }
+            .store(in: &cancellables)
     }
     
     // MARK: - Queue Management
@@ -203,26 +210,18 @@ class DownloadQueue: ObservableObject {
             items[index].status = .waiting
             items[index].progress = 0
             
-            // Check if this was a format error - keep the error message if format was changed
-            if let error = items[index].errorMessage, 
-               error.contains("Using alternative format") {
-                // Keep the message so user knows alternative format is being used
-                items[index].errorMessage = nil
-            } else {
-                items[index].errorMessage = nil
-            }
+            items[index].errorMessage = nil
         }
         processQueue()
     }
     
-    // Retry with different format
     func retryWithFormat(_ item: QueueItem, format: VideoFormat) {
         guard item.status == .failed else { return }
         if let index = items.firstIndex(where: { $0.id == item.id }) {
             items[index].format = format
             items[index].status = .waiting
             items[index].progress = 0
-            items[index].errorMessage = "Retrying with: \(format.qualityLabel)"
+            items[index].errorMessage = nil
             
             PersistentDebugLogger.shared.log(
                 "Manual format retry",

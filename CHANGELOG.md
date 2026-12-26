@@ -4,13 +4,33 @@ All notable changes to Fetcha Stream will be documented in this file.
 
 ## [Unreleased]
 
-### Fixed: downloads fail with "The requested video format is not available"
-- Fetcha now prefers the user's installed yt-dlp (manual path, Homebrew, MacPorts, pip) over the copy bundled in the app. The bundled yt-dlp (2025.08.22) predates the JavaScript challenge solver that YouTube has required since yt-dlp 2025.11.12, so it returned few or no YouTube formats even when the user's own yt-dlp worked. The bundled copy is now only a last resort.
-- Every yt-dlp call (metadata, playlist check, filename preview, download) now runs with the same PATH, including Homebrew and `~/.deno/bin`, so yt-dlp finds Deno consistently. Previously only the download call set PATH, so metadata and download could see different format lists.
-- Downloads now use a fallback format selector (`<id>+bestaudio/<id>/bestvideo*[height<=H]+bestaudio/best[height<=H]/bestvideo*+bestaudio/best`) instead of a bare format ID, so a format that is no longer offered degrades to the closest match instead of failing.
-- Each candidate yt-dlp/ffmpeg is test-run before use; binaries that cannot launch (for example the bundled ffmpeg, which is linked against Homebrew's ffmpeg 7.1.1_3 libraries) are skipped.
-- yt-dlp warnings are no longer suppressed during metadata fetch. They are logged to the debug console, and a notification explains when Deno is missing or yt-dlp is older than 2025.11.12.
-- Playlist checks now read yt-dlp's output while it runs instead of after it exits, avoiding a possible stall on large JSON output.
+### Added
+- One engine layer for yt-dlp, Deno and ffmpeg. The status bar, Preferences > Engine and setup show version, origin, location, progress and recent changes.
+- Fetcha downloads yt-dlp and Deno from their official releases, checks the SHA-256 checksum, test-runs them, and uses the newest working copy on the Mac.
+- Several links can be pasted at once, and links can be dropped on the window.
+- Quality and Audio Only are chosen beside the link field.
+
+### Changed
+- Setup is a single page and no longer installs Homebrew or asks for an administrator password.
+- The window opens with only the link field and the queue. History and details have visible buttons.
+- Copying is noticed within half a second. On macOS 15.4 and later, Fetcha asks macOS whether the clipboard looks like a link before reading it.
+- A link is looked up with one yt-dlp call instead of two or three.
+- yt-dlp and ffmpeg are no longer bundled. The bundled yt-dlp was from August 2025, and the bundled ffmpeg needed one exact Homebrew version.
+- The sandbox build setting is off, as in the released 1.3.3 app. A sandboxed build could not maintain its own tools.
+
+### Fixed
+- "Requested format is not available" was shown for unrelated errors, because any message containing the letters "format" (as in "information") matched. The actual reason is shown now.
+- Automatic downloads used the best single-file format, which is often low resolution. They now follow the chosen quality.
+- The Homebrew update check could never report an update, and the automatic-update switches did nothing.
+- Pausing marked a download as failed, and resuming could leave a truncated file marked complete.
+- Firefox cookies were requested with an invalid profile name.
+- Links containing `;`, `|` or `$` were cut short.
+- The "Lowest Quality" setting produced an invalid request.
+- Without ffmpeg, a finished download was reported as failed.
+- Several menu items did nothing.
+
+### Removed
+- About 25 source files that nothing used, and the format-fallback settings, which the new format selection makes unnecessary.
 
 ## [1.2.1] - 2025-09-15
 
