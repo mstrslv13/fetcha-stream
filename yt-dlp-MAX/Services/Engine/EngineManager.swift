@@ -200,9 +200,10 @@ final class EngineManager: ObservableObject {
     @discardableResult
     func update(_ tool: EngineTool) async -> Bool {
         guard let before = status[tool], !before.phase.isBusy else { return false }
+        // Busy from the first moment, so progress is shown and a second click does nothing
+        status[tool]?.phase = .checking
         do {
             if releases[tool] == nil {
-                status[tool]?.phase = .checking
                 releases[tool] = try await EngineInstaller.latestRelease(of: tool)
             }
             if let release = releases[tool] {

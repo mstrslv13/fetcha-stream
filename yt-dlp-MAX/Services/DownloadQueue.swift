@@ -272,7 +272,9 @@ class DownloadQueue: ObservableObject {
     }
     
     private func startDownload(_ item: QueueItem) async {
-        guard let index = items.firstIndex(where: { $0.id == item.id }) else { return }
+        // Two passes over the queue can pick the same item; only the first may start it
+        guard item.status == .waiting, !activeDownloads.contains(item.id),
+              let index = items.firstIndex(where: { $0.id == item.id }) else { return }
         
         items[index].stoppedByUser = false
         items[index].status = .downloading

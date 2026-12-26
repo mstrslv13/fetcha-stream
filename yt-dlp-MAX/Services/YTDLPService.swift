@@ -610,22 +610,21 @@ class YTDLPService {
             }
         }
         
-        // Store the process reference so it can be cancelled
-        await MainActor.run {
-            if let task = downloadTask.downloadTask {
-                task.process = process
-            }
-        }
-        
-        // Start the process
+        // Start the process. Checking for a pause or cancel, launching, and storing the
+        // process happen together on the main actor, so a stop is never missed and
+        // terminate() is never called on a process that has not been launched.
         do {
-            try process.run()
-            PersistentDebugLogger.shared.log("Download process started", level: .success)
-            
-            await MainActor.run {
+            try await MainActor.run {
+                guard !downloadTask.stoppedByUser else { throw CancellationError() }
+                try process.run()
+                downloadTask.downloadTask?.process = process
                 downloadTask.downloadStatus = "Downloading"
-                downloadTask.status = .downloading
             }
+            PersistentDebugLogger.shared.log("Download process started", level: .success)
+        } catch is CancellationError {
+            outputPipe.fileHandleForReading.readabilityHandler = nil
+            errorPipe.fileHandleForReading.readabilityHandler = nil
+            throw CancellationError()
         } catch {
             PersistentDebugLogger.shared.log("Failed to start download", level: .error, details: error.localizedDescription)
             throw error
