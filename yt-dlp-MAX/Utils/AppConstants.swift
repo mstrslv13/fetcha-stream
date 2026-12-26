@@ -34,7 +34,7 @@ struct AppConstants {
     // MARK: - Support
     
     static let supportEmail = "dev@fetcha.stream"
-    static let githubIssuesURL = "https://github.com/mstrslv13/fetcha/issues"
+    static let githubIssuesURL = "https://github.com/mstrslv13/fetcha-stream/issues"
     static let buyMeCoffeeURL = "https://buymeacoffee.com/mstrslva"
     
     // MARK: - Feature Flags

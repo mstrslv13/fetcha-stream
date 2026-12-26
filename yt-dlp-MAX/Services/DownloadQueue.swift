@@ -2,7 +2,7 @@ import Foundation
 import AppKit
 import Combine
 
-// Simple download task for queue system (legacy - kept for compatibility)
+// Holds the running process and its progress for one queue item
 class QueueDownloadTaskLegacy: ObservableObject {
     let url: String
     @Published var progress: Double = 0
@@ -20,7 +20,6 @@ class QueueDownloadTaskLegacy: ObservableObject {
     }
 }
 
-// Alias for compatibility with CompactQueueView
 typealias QueueDownloadTask = QueueItem
 
 @MainActor
@@ -28,8 +27,6 @@ class DownloadQueue: ObservableObject {
     @Published var items: [QueueItem] = []
     @Published var currentDownload: QueueItem?
     @Published var downloadLocation: URL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first!
-    @Published var useConsistentFormat = false
-    @Published var consistentFormatType: FormatType = .bestVideo
     @Published var isPaused = false  // Global pause state for queue
     @Published var maxConcurrentDownloads = 3 {
         didSet {
@@ -56,6 +53,9 @@ class DownloadQueue: ObservableObject {
             .sink { [weak self] _ in
                 DispatchQueue.main.async {
                     guard let self = self else { return }
+                    if self.maxConcurrentDownloads != self.preferences.maxConcurrentDownloads {
+                        self.maxConcurrentDownloads = self.preferences.maxConcurrentDownloads
+                    }
                     if !self.preferences.downloadPath.isEmpty {
                         self.downloadLocation = URL(fileURLWithPath: self.preferences.resolvedDownloadPath)
                         // Update waiting items with new location
@@ -68,23 +68,15 @@ class DownloadQueue: ObservableObject {
     
     // MARK: - Queue Management
     
-    func addToQueue(url: String, format: VideoFormat?, videoInfo: VideoInfo) {
-        // Determine format to use
-        let formatToUse: VideoFormat?
-        if useConsistentFormat {
-            // Use format type to select best format for this video
-            formatToUse = consistentFormatType.getBestFormat(from: videoInfo.formats ?? [])
-        } else {
-            formatToUse = format
-        }
-        
+    @discardableResult
+    func addToQueue(url: String, format: VideoFormat?, videoInfo: VideoInfo) -> QueueItem {
         // Determine download location based on format type and preferences
         let itemDownloadLocation: URL
         if preferences.useSeparateLocations {
-            if preferences.downloadAudio || (formatToUse?.acodec != nil && formatToUse?.vcodec == "none") {
+            if preferences.downloadAudio || (format?.acodec != nil && format?.vcodec == "none") {
                 // Audio-only download
                 itemDownloadLocation = URL(fileURLWithPath: preferences.resolvedAudioPath)
-            } else if formatToUse?.vcodec != nil && formatToUse?.acodec == "none" {
+            } else if format?.vcodec != nil && format?.acodec == "none" {
                 // Video-only download
                 itemDownloadLocation = URL(fileURLWithPath: preferences.resolvedVideoOnlyPath)
             } else {
@@ -97,7 +89,7 @@ class DownloadQueue: ObservableObject {
         
         let item = QueueItem(
             url: url,
-            format: formatToUse,
+            format: format,
             videoInfo: videoInfo,
             downloadLocation: itemDownloadLocation
         )
@@ -118,6 +110,7 @@ class DownloadQueue: ObservableObject {
         if !isPaused {
             processQueue()
         }
+        return item
     }
     
     func removeFromQueue(_ item: QueueItem) {
@@ -128,11 +121,6 @@ class DownloadQueue: ObservableObject {
         itemCancellables[item.id]?.cancel()
         itemCancellables.removeValue(forKey: item.id)
         items.removeAll { $0.id == item.id }
-    }
-    
-    // Alias for CompactQueueView compatibility
-    func removeItem(_ item: QueueItem) {
-        removeFromQueue(item)
     }
     
     func prioritizeItem(_ item: QueueItem) {
@@ -155,8 +143,11 @@ class DownloadQueue: ObservableObject {
     
     func pauseDownload(_ item: QueueItem) {
         guard let index = items.firstIndex(where: { $0.id == item.id }) else { return }
+        items[index].stoppedByUser = true
         items[index].status = .paused
-        cancelDownload(item)
+        items[index].downloadStatus = "Paused"
+        // startDownload sees the process end and frees its slot
+        items[index].downloadTask?.process?.terminate()
     }
     
     func resumeDownload(_ item: QueueItem) {
@@ -206,13 +197,6 @@ class DownloadQueue: ObservableObject {
         processQueue()
     }
     
-    // Public method for CompactQueueView to start a specific download
-    func startDownload(_ item: QueueItem) {
-        guard item.status == .waiting else { return }
-        processQueue()
-    }
-    
-    // Public method for CompactQueueView to retry a specific download
     func retryDownload(_ item: QueueItem) {
         guard item.status == .failed else { return }
         if let index = items.firstIndex(where: { $0.id == item.id }) {
@@ -258,7 +242,7 @@ class DownloadQueue: ObservableObject {
         Task {
             // Start multiple downloads up to the limit
             while activeDownloads.count < maxConcurrentDownloads {
-                guard let nextItem = items.first(where: { $0.status == .waiting }) else {
+                guard let nextItem = items.first(where: { $0.status == .waiting && !activeDownloads.contains($0.id) }) else {
                     break
                 }
                 
@@ -291,6 +275,7 @@ class DownloadQueue: ObservableObject {
     private func startDownload(_ item: QueueItem) async {
         guard let index = items.firstIndex(where: { $0.id == item.id }) else { return }
         
+        items[index].stoppedByUser = false
         items[index].status = .downloading
         activeDownloads.insert(item.id)
         
@@ -407,7 +392,8 @@ class DownloadQueue: ObservableObject {
             }
         } catch {
             await MainActor.run {
-                if let idx = self.items.firstIndex(where: { $0.id == item.id }) {
+                // When the user stopped it, the item already shows what they asked for
+                if !item.stoppedByUser, let idx = self.items.firstIndex(where: { $0.id == item.id }) {
                     self.items[idx].status = .failed
                     self.items[idx].errorMessage = error.localizedDescription
                     PersistentDebugLogger.shared.log("Download failed for: \(item.title)", level: .error, details: error.localizedDescription)
@@ -429,22 +415,12 @@ class DownloadQueue: ObservableObject {
     }
     
     func cancelDownload(_ item: QueueItem) {
-        // Terminate the yt-dlp process
-        if let task = item.downloadTask {
-            task.process?.terminate()
-        }
-        
-        // Update item status
-        if let index = items.firstIndex(where: { $0.id == item.id }) {
-            items[index].status = .failed
-            items[index].errorMessage = "Cancelled by user"
-            items[index].downloadStatus = "Cancelled"
-        }
-        
-        activeDownloads.remove(item.id)
-        
-        // Process next item in queue
-        processQueue()
+        item.stoppedByUser = true
+        item.status = .failed
+        item.errorMessage = "Cancelled by user"
+        item.downloadStatus = "Cancelled"
+        // If a process is running, startDownload sees it end and starts the next item
+        item.downloadTask?.process?.terminate()
     }
     
     // MARK: - Helper Methods
@@ -490,23 +466,11 @@ class DownloadQueue: ObservableObject {
     
     // MARK: - Settings Management
     
-    func setConsistentFormatType(_ type: FormatType) {
-        consistentFormatType = type
-        UserDefaults.standard.set(type.rawValue, forKey: "consistentFormatType")
-    }
-    
     private func loadSettings() {
         // Load max concurrent downloads
         let savedMax = UserDefaults.standard.integer(forKey: "maxConcurrentDownloads")
         if savedMax > 0 && savedMax <= 10 {
             maxConcurrentDownloads = savedMax
-        }
-        
-        // Load consistent format settings
-        useConsistentFormat = UserDefaults.standard.bool(forKey: "useConsistentFormat")
-        if let savedType = UserDefaults.standard.string(forKey: "consistentFormatType"),
-           let type = FormatType(rawValue: savedType) {
-            consistentFormatType = type
         }
     }
     
@@ -518,10 +482,12 @@ class QueueItem: Identifiable, ObservableObject, Equatable {
     let id = UUID()
     let url: String
     @Published var format: VideoFormat?
-    var videoInfo: VideoInfo
+    @Published var videoInfo: VideoInfo
     var downloadLocation: URL
     
     @Published var status: DownloadStatus = .waiting
+    /// Why the user stopped the running process, so it is not reported as a failure
+    var stoppedByUser = false
     @Published var progress: Double = 0
     @Published var downloadStatus: String = ""
     @Published var speed: String = ""
@@ -557,8 +523,6 @@ class QueueItem: Identifiable, ObservableObject, Equatable {
         lhs.id == rhs.id
     }
     
-    // Computed properties for CompactQueueView compatibility
-    var selectedFormat: VideoFormat? { format }
     var statusMessage: String {
         switch status {
         case .waiting: return "Waiting"

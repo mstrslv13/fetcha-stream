@@ -15,7 +15,6 @@ class AppPreferences: ObservableObject {
     @AppStorage("keepOriginalFiles") var keepOriginalFiles: Bool = false
     @AppStorage("autoAddToQueue") var autoAddToQueue: Bool = true
     @AppStorage("skipMetadataFetch") var skipMetadataFetch: Bool = false
-    @AppStorage("singlePaneMode") var singlePaneMode: Bool = true
     @AppStorage("maxConcurrentDownloads") var maxConcurrentDownloads: Int = 3
     @AppStorage("namingTemplate") var namingTemplate: String = "%(title)s.%(ext)s"
     @AppStorage("createSubfolders") var createSubfolders: Bool = false
@@ -48,10 +47,6 @@ class AppPreferences: ObservableObject {
     @AppStorage("reversePlaylist") var reversePlaylist: Bool = false  // Download playlist in reverse order
     
     // Format Fallback Settings
-    @AppStorage("autoSelectFallbackFormat") var autoSelectFallbackFormat: Bool = true
-    @AppStorage("preferManualFormatSelection") var preferManualFormatSelection: Bool = false
-    @AppStorage("fallbackToLowerQuality") var fallbackToLowerQuality: Bool = true
-    @AppStorage("maxFallbackQuality") var maxFallbackQuality: Int = 1080
     
     // Post-Processing Settings
     @AppStorage("enablePostProcessing") var enablePostProcessing: Bool = false
@@ -112,42 +107,6 @@ class AppPreferences: ObservableObject {
             return resolvedDownloadPath
         }
         return NSString(string: extractedAudioPath).expandingTildeInPath
-    }
-    
-    var resolvedFfmpegPath: String {
-        if !ffmpegPath.isEmpty {
-            return NSString(string: ffmpegPath).expandingTildeInPath
-        }
-        // Auto-detect ffmpeg
-        let paths = [
-            "/opt/homebrew/bin/ffmpeg",  // Apple Silicon Homebrew
-            "/usr/local/bin/ffmpeg",      // Intel Homebrew
-            "/usr/bin/ffmpeg"              // System
-        ]
-        for path in paths {
-            if FileManager.default.fileExists(atPath: path) {
-                return path
-            }
-        }
-        // Try which command
-        let task = Process()
-        task.launchPath = "/usr/bin/which"
-        task.arguments = ["ffmpeg"]
-        let pipe = Pipe()
-        task.standardOutput = pipe
-        task.standardError = Pipe()
-        do {
-            try task.run()
-            task.waitUntilExit()
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            if let path = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !path.isEmpty {
-                return path
-            }
-        } catch {
-            // Ignore errors
-        }
-        return "ffmpeg"  // Fallback to PATH
     }
     
     // Available quality options
@@ -244,7 +203,6 @@ class AppPreferences: ObservableObject {
         keepOriginalFiles = false
         autoAddToQueue = true
         skipMetadataFetch = false
-        singlePaneMode = true
         maxConcurrentDownloads = 3
         
         // Naming settings
@@ -280,10 +238,6 @@ class AppPreferences: ObservableObject {
         reversePlaylist = false
         
         // Format fallback settings
-        autoSelectFallbackFormat = true
-        preferManualFormatSelection = false
-        fallbackToLowerQuality = true
-        maxFallbackQuality = 1080
         
         // Post-processing settings
         enablePostProcessing = false

@@ -43,18 +43,8 @@ class InputValidator {
             PersistentDebugLogger.shared.log("Warning: URL points to private/local host", level: .warning)
         }
         
-        // Check for actually dangerous shell injection attempts
-        // Ampersands (&) are safe in URLs and commonly used for parameters
-        let dangerousChars = CharacterSet(charactersIn: ";|$`\\")
-        let components = cleaned.components(separatedBy: dangerousChars)
-        
-        // If the URL was split by dangerous characters, it's suspicious
-        if components.count > 1 {
-            PersistentDebugLogger.shared.log("URL contains potentially dangerous shell characters", level: .warning)
-            // Return the first component only (before any dangerous char)
-            return components.first
-        }
-        
+        // No shell is involved: the link is passed to yt-dlp as a single argument, so
+        // characters such as ; | and $ are harmless and must be kept.
         return cleaned
     }
     

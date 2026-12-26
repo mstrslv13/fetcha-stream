@@ -3,7 +3,11 @@ import SwiftUI
 struct PreferencesView: View {
     @StateObject private var preferences = AppPreferences.shared
     @ObservedObject private var themeManager = ThemeManager.shared
-    @State private var selectedSection = "general"
+    @State private var selectedSection: String
+
+    init(section: String = "general") {
+        _selectedSection = State(initialValue: section)
+    }
 
     var body: some View {
         HSplitView {
@@ -21,8 +25,8 @@ struct PreferencesView: View {
                 Label("Post-Processing", systemImage: "gearshape.2")
                     .tag("postprocessing")
                 
-                Label("Update", systemImage: "arrow.triangle.2.circlepath")
-                    .tag("update")
+                Label("Engine", systemImage: "engine.combustion")
+                    .tag("engine")
                 
                 Label("Privacy", systemImage: "lock.shield")
                     .tag("privacy")
@@ -45,8 +49,8 @@ struct PreferencesView: View {
                     NamingPreferencesView()
                 case "postprocessing":
                     PostProcessingPreferencesView()
-                case "update":
-                    UpdatePreferencesView()
+                case "engine":
+                    EnginePreferencesView()
                 case "privacy":
                     PrivacyPreferencesView()
                 case "about":
@@ -133,26 +137,6 @@ struct GeneralPreferencesView: View {
                     Text("\(preferences.retryAttempts)")
                         .frame(width: 30)
                 }
-            }
-            
-            // Format Fallback Settings
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Format Fallback")
-                    .font(.headline)
-                
-                Toggle("Auto-select alternative format when unavailable", 
-                       isOn: $preferences.autoSelectFallbackFormat)
-                    .help("Automatically choose a similar format if the requested one isn't available")
-                
-                Toggle("Prefer manual format selection on errors", 
-                       isOn: $preferences.preferManualFormatSelection)
-                    .disabled(!preferences.autoSelectFallbackFormat)
-                    .help("Show format selection dialog instead of automatic fallback")
-                
-                Toggle("Allow fallback to lower quality", 
-                       isOn: $preferences.fallbackToLowerQuality)
-                    .disabled(!preferences.autoSelectFallbackFormat)
-                    .help("Use lower quality formats if higher ones aren't available")
             }
             
             // Browser Cookies
@@ -533,8 +517,6 @@ struct NamingPreferencesView: View {
 
 struct PostProcessingPreferencesView: View {
     @StateObject private var preferences = AppPreferences.shared
-    @State private var showingFfmpegPicker = false
-    @State private var ffmpegStatus = "Checking..."
     
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
@@ -655,33 +637,6 @@ struct PostProcessingPreferencesView: View {
                         }
                     }
                     
-                    Divider()
-                    
-                    // ffmpeg Configuration
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("ffmpeg Configuration")
-                            .font(.headline)
-                        
-                        HStack {
-                            Text("ffmpeg path:")
-                            TextField("Auto-detect", text: $preferences.ffmpegPath)
-                                .textFieldStyle(RoundedBorderTextFieldStyle())
-                                .frame(width: 300)
-                                .help("Leave empty to auto-detect ffmpeg")
-                            
-                            Button("Browse...") {
-                                showingFfmpegPicker = true
-                            }
-                        }
-                        
-                        HStack {
-                            Text("Status:")
-                            Text(ffmpegStatus)
-                                .foregroundColor(ffmpegStatus.contains("Found") ? .green : .orange)
-                                .font(.caption)
-                        }
-                    }
-                    .padding(.leading, 20)
                 }
             }
             
@@ -709,288 +664,6 @@ struct PostProcessingPreferencesView: View {
             Spacer()
         }
         .padding(30)
-        .onAppear {
-            checkFfmpegStatus()
-        }
-        .fileImporter(
-            isPresented: $showingFfmpegPicker,
-            allowedContentTypes: [.unixExecutable],
-            allowsMultipleSelection: false
-        ) { result in
-            if case .success(let files) = result, let file = files.first {
-                preferences.ffmpegPath = file.path
-                checkFfmpegStatus()
-            }
-        }
-    }
-    
-    func checkFfmpegStatus() {
-        let ffmpegPath = preferences.resolvedFfmpegPath
-        
-        Task {
-            do {
-                let task = Process()
-                task.executableURL = URL(fileURLWithPath: ffmpegPath)
-                task.arguments = ["-version"]
-                
-                let pipe = Pipe()
-                task.standardOutput = pipe
-                task.standardError = Pipe()
-                
-                try task.run()
-                task.waitUntilExit()
-                
-                if task.terminationStatus == 0 {
-                    let data = pipe.fileHandleForReading.readDataToEndOfFile()
-                    if let output = String(data: data, encoding: .utf8),
-                       let firstLine = output.split(separator: "\n").first {
-                        await MainActor.run {
-                            ffmpegStatus = "Found: \(firstLine)"
-                        }
-                    } else {
-                        await MainActor.run {
-                            ffmpegStatus = "Found at: \(ffmpegPath)"
-                        }
-                    }
-                } else {
-                    await MainActor.run {
-                        ffmpegStatus = "Invalid ffmpeg executable"
-                    }
-                }
-            } catch {
-                await MainActor.run {
-                    ffmpegStatus = "Not found. Please install ffmpeg."
-                }
-            }
-        }
-    }
-}
-
-struct UpdatePreferencesView: View {
-    @StateObject private var preferences = AppPreferences.shared
-    @StateObject private var dependencyChecker = DependencyUpdateChecker.shared
-    @State private var ytdlpVersion = "Checking..."
-    @State private var ffmpegVersion = "Checking..."
-    @State private var updateMessage = ""
-    @State private var fetchaUpdateAvailable = false
-    @State private var fetchaUpdateURL = ""
-    
-    var body: some View {
-        VStack(alignment: .leading, spacing: 20) {
-            Text("Update")
-                .font(.title)
-                .fontWeight(.bold)
-                .padding(.bottom, 10)
-            
-            // Version Information
-            GroupBox("Installed Versions") {
-                VStack(alignment: .leading, spacing: 12) {
-                    // Fetcha App Version
-                    HStack {
-                        Image(systemName: "app.badge")
-                            .foregroundColor(.secondary)
-                        Text("Fetcha:")
-                            .frame(width: 80, alignment: .leading)
-                        Text("v\(AppConstants.appVersion)")
-                            .foregroundColor(.secondary)
-                        Spacer()
-                        if fetchaUpdateAvailable {
-                            Button("Download Update") {
-                                if let url = URL(string: fetchaUpdateURL) {
-                                    NSWorkspace.shared.open(url)
-                                }
-                            }
-                            .help("Download the latest version of Fetcha")
-                        }
-                    }
-                    
-                    Divider()
-                    
-                    HStack {
-                        Image(systemName: "arrow.down.circle")
-                            .foregroundColor(.secondary)
-                        Text("yt-dlp:")
-                            .frame(width: 80, alignment: .leading)
-                        if let current = dependencyChecker.ytdlpCurrentVersion,
-                           let latest = dependencyChecker.ytdlpLatestVersion {
-                            Text("\(current) → \(latest)")
-                                .foregroundColor(.orange)
-                        } else {
-                            Text(ytdlpVersion)
-                                .foregroundColor(.secondary)
-                        }
-                        Spacer()
-                        Button("Upgrade") {
-                            Task { await updateYtdlp() }
-                        }
-                        .disabled(!dependencyChecker.ytdlpUpdateAvailable)
-                        .help(dependencyChecker.ytdlpUpdateAvailable ? "Upgrade yt-dlp via Homebrew" : "Up to date")
-                    }
-
-                    HStack {
-                        Image(systemName: "film")
-                            .foregroundColor(.secondary)
-                        Text("ffmpeg:")
-                            .frame(width: 80, alignment: .leading)
-                        if let current = dependencyChecker.ffmpegCurrentVersion,
-                           let latest = dependencyChecker.ffmpegLatestVersion {
-                            Text("\(current) → \(latest)")
-                                .foregroundColor(.orange)
-                        } else {
-                            Text(ffmpegVersion)
-                                .foregroundColor(.secondary)
-                        }
-                        Spacer()
-                        Button("Upgrade") {
-                            Task { await updateFfmpeg() }
-                        }
-                        .disabled(!dependencyChecker.ffmpegUpdateAvailable)
-                        .help(dependencyChecker.ffmpegUpdateAvailable ? "Upgrade ffmpeg via Homebrew" : "Up to date")
-                    }
-                }
-                .padding(12)
-            }
-            
-            // Update Settings
-            VStack(alignment: .leading, spacing: 12) {
-                Text("Update Settings")
-                    .font(.headline)
-                
-                Toggle("Automatically check for updates", isOn: $preferences.autoUpdateCheck)
-                Toggle("Automatically install updates", isOn: $preferences.autoInstallUpdates)
-                    .disabled(!preferences.autoUpdateCheck)
-                Toggle("Show notifications", isOn: $preferences.notifyUpdates)
-                    .disabled(!preferences.autoUpdateCheck)
-            }
-            
-            // Check Now Button
-            HStack {
-                Button("Check for Updates Now") {
-                    checkForUpdates()
-                }
-                .disabled(dependencyChecker.isChecking)
-
-                if dependencyChecker.isChecking {
-                    ProgressView()
-                        .scaleEffect(0.7)
-                    Text("Checking via Homebrew...")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                }
-            }
-            
-            // Status Message
-            if !updateMessage.isEmpty {
-                Text(updateMessage)
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                    .padding(.top, 8)
-            }
-            
-            Spacer()
-        }
-        .padding(30)
-        .onAppear {
-            checkVersions()
-        }
-    }
-    
-    func checkVersions() {
-        Task {
-            // Check yt-dlp version
-            do {
-                let result = try await runCommand("/opt/homebrew/bin/yt-dlp --version")
-                await MainActor.run {
-                    ytdlpVersion = result.trimmingCharacters(in: .whitespacesAndNewlines)
-                }
-            } catch {
-                await MainActor.run {
-                    ytdlpVersion = "Not installed"
-                }
-            }
-            
-            // Check ffmpeg version
-            do {
-                let result = try await runCommand("/opt/homebrew/bin/ffmpeg -version")
-                if let firstLine = result.split(separator: "\n").first {
-                    let version = String(firstLine).replacingOccurrences(of: "ffmpeg version ", with: "")
-                    await MainActor.run {
-                        ffmpegVersion = String(version.split(separator: " ").first ?? "Unknown")
-                    }
-                }
-            } catch {
-                await MainActor.run {
-                    ffmpegVersion = "Not installed"
-                }
-            }
-        }
-    }
-    
-    func checkForUpdates() {
-        updateMessage = "Checking for updates..."
-
-        Task {
-            // Check both Fetcha app and dependencies
-            await UpdateChecker.shared.checkForUpdates()
-            await dependencyChecker.checkForUpdates()
-
-            await MainActor.run {
-                if dependencyChecker.ytdlpUpdateAvailable || dependencyChecker.ffmpegUpdateAvailable {
-                    var needsUpdate: [String] = []
-                    if dependencyChecker.ytdlpUpdateAvailable { needsUpdate.append("yt-dlp") }
-                    if dependencyChecker.ffmpegUpdateAvailable { needsUpdate.append("ffmpeg") }
-                    updateMessage = "Updates available for: \(needsUpdate.joined(separator: ", "))"
-                } else {
-                    updateMessage = "Everything is up to date"
-                }
-            }
-        }
-    }
-
-    func updateYtdlp() async {
-        updateMessage = "Upgrading yt-dlp via Homebrew..."
-
-        let success = await dependencyChecker.upgradeYtdlp()
-
-        await MainActor.run {
-            if success {
-                updateMessage = "yt-dlp upgraded successfully"
-                checkVersions()
-            } else {
-                updateMessage = "Failed to upgrade yt-dlp"
-            }
-        }
-    }
-
-    func updateFfmpeg() async {
-        updateMessage = "Upgrading ffmpeg via Homebrew..."
-
-        let success = await dependencyChecker.upgradeFfmpeg()
-
-        await MainActor.run {
-            if success {
-                updateMessage = "ffmpeg upgraded successfully"
-                checkVersions()
-            } else {
-                updateMessage = "Failed to upgrade ffmpeg"
-            }
-        }
-    }
-    
-    func runCommand(_ command: String) async throws -> String {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/bash")
-        process.arguments = ["-c", command]
-        
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = pipe
-        
-        try process.run()
-        process.waitUntilExit()
-        
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        return String(data: data, encoding: .utf8) ?? ""
     }
 }
 

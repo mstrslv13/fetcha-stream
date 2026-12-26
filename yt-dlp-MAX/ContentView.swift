@@ -1,385 +1,122 @@
 import SwiftUI
-import UniformTypeIdentifiers
-import AppKit
-import Combine
 
+/// The main window: one place to put links, one list of what is happening to them.
+/// History and details open beside it when wanted.
 struct ContentView: View {
+    @StateObject private var downloadQueue: DownloadQueue
+    @StateObject private var intake: LinkIntake
+    @StateObject private var preferences = AppPreferences.shared
+    @ObservedObject private var themeManager = ThemeManager.shared
+
     @State private var urlString = ""
-    @State private var statusMessage = "Paste a video URL to start downloading"
-    @State private var isLoading = false
-    @State private var videoInfo: VideoInfo?
-    @State private var selectedFormat: VideoFormat?
-    @State private var showingDebugView = false
-    @State private var lastClipboard = ""
     @State private var selectedQueueItem: QueueDownloadTask?
     @State private var selectedHistoryItem: DownloadHistory.DownloadRecord?
-    @State private var showingPlaylistConfirmation = false
-    @State private var detectedPlaylistInfo: PlaylistConfirmationView.PlaylistInfo?
-    @State private var showHistoryPanel = false
-    @State private var showDetailsPanel = true
-    @State private var historyPanelWidth: CGFloat = 300
-    @State private var preferencesWindow: NSWindow?
-    @State private var showingBatchImportResult = false
-    @State private var batchImportResult: BatchImportService.ImportResult?
+    @AppStorage("showHistoryPanel") private var showHistory = false
+    @AppStorage("showDetailsPanel") private var showDetails = false
+    @State private var showDevTools = false
+    @State private var showNotifications = false
+    @State private var isDropTarget = false
+
+    @State private var batchImport: BatchImportService.ImportResult?
     @State private var showingRSSImport = false
     @State private var rssURL = ""
     @State private var rssFeed: RSSFeedParser.RSSFeed?
-    @State private var showingRSSPreview = false
-    @State private var showDevTools = false
-    @State private var showNotifications = false
-    @StateObject private var downloadQueue = DownloadQueue()
-    @StateObject private var preferences = AppPreferences.shared
-    @StateObject private var downloadHistory = DownloadHistory.shared
-    @StateObject private var debugLogger = PersistentDebugLogger.shared
-    @StateObject private var notificationCenter = AppNotificationCenter.shared
-    @ObservedObject private var themeManager = ThemeManager.shared
+    @State private var importMessage: String?
 
-    private let ytdlpService = YTDLPService()
-    // PERFORMANCE FIX: Changed from 0.5s to 2s and only active when auto-add is enabled
-    @State private var pasteboardTimer: Timer.TimerPublisher?
-    @State private var timerCancellable: AnyCancellable?
-    
+    private let historyWidth: CGFloat = 300
+    private let detailsWidth: CGFloat = 350
+
+    init() {
+        let queue = DownloadQueue()
+        _downloadQueue = StateObject(wrappedValue: queue)
+        _intake = StateObject(wrappedValue: LinkIntake(queue: queue))
+    }
+
     var body: some View {
         VStack(spacing: 0) {
-            // Main content area
             HStack(spacing: 0) {
-            // History/Debug panel on the left with smoother animation
-            if showHistoryPanel {
-                FileHistoryPanel(selectedItem: $selectedHistoryItem)
-                    .onChange(of: selectedHistoryItem) { oldValue, newValue in
-                        // Clear queue selection when history item is selected
-                        if newValue != nil {
-                            selectedQueueItem = nil
-                        }
-                    }
-                    .frame(width: historyPanelWidth)
-                    // PERFORMANCE FIX: Simplified animation
-                    .transition(.move(edge: .leading))
-                    .animation(.easeInOut(duration: 0.2), value: showHistoryPanel)
-                
-                // Invisible resize handle (no icon, cursor feedback only)
-                Rectangle()
-                    .fill(Color.clear)
-                    .frame(width: 6)
-                    .contentShape(Rectangle())
-                    .onHover { hovering in
-                        if hovering {
-                            NSCursor.resizeLeftRight.push()
-                        } else {
-                            NSCursor.pop()
-                        }
-                    }
-                    .gesture(
-                        DragGesture()
-                            .onChanged { value in
-                                let newWidth = historyPanelWidth + value.translation.width
-                                historyPanelWidth = min(max(newWidth, 250), 500)
-                            }
-                    )
+                if showHistory {
+                    FileHistoryPanel(selectedItem: $selectedHistoryItem).frame(width: historyWidth)
+                    Divider()
+                }
 
-                // Subtle divider line
-                Divider()
-                    .background(Color.white.opacity(0.05))
-            }
-            
-            // Toggle button for history panel (invisible but functional)
-            VStack {
-                Spacer()
-                Button(action: {
-                    // PERFORMANCE FIX: Simpler animation
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        showHistoryPanel.toggle()
-                        // Resize window to accommodate panel
-                        resizeWindowForPanels(showHistory: showHistoryPanel, showDetails: showDetailsPanel)
-                    }
-                }) {
-                    Color.clear
-                        .frame(width: 10, height: 100)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .help("Toggle History Panel")
-                .accessibilityLabel("Toggle History Panel")
-                .accessibilityHint("Shows or hides the download history panel")
-                Spacer()
-            }
-            
-            // Main column with URL input and queue
-            VStack(spacing: 0) {
-                // Private mode indicator
-                if preferences.privateMode && preferences.privateModeShowIndicator {
-                    HStack {
-                        Image(systemName: "lock.shield.fill")
-                            .foregroundColor(.orange)
-                        Text("Private Mode Active")
-                            .font(.caption)
-                            .fontWeight(.semibold)
-                        Text("• History not saved")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                        Spacer()
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .background(Color.orange.opacity(0.1))
-                    .overlay(
-                        Rectangle()
-                            .stroke(Color.orange.opacity(0.3), lineWidth: 1)
-                    )
-                }
-                
-                // URL input field
-                VStack(spacing: 8) {
-                    HStack(spacing: 8) {
-                        TextField("Paste video URL here...", text: $urlString)
-                            .textFieldStyle(RoundedBorderTextFieldStyle())
-                            .onSubmit {
-                                handleURLSubmit()
-                            }
-                            .onChange(of: urlString) { oldValue, newValue in
-                                if preferences.autoAddToQueue && isValidURL(newValue) {
-                                    handleURLSubmit()
-                                }
-                            }
-                        
-                        Button(action: {
-                            pasteAndProcess()
-                        }) {
-                            Image(systemName: "doc.on.clipboard.fill")
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .help("Paste and add to queue")
-                        .accessibilityLabel("Paste URL")
-                        .accessibilityHint("Paste URL from clipboard and add to queue")
-                        
-                        if !preferences.autoAddToQueue {
-                            Button("Add to Queue") {
-                                handleURLSubmit()
-                            }
-                            .accessibilityLabel("Add to Queue")
-                            .accessibilityHint("Add the entered URL to the download queue")
-                            .disabled(urlString.isEmpty || isLoading)
-                        }
-                        
-                        // Queue pause/resume button
-                        if !downloadQueue.items.isEmpty {
-                            Button(action: {
-                                downloadQueue.togglePause()
-                            }) {
-                                HStack(spacing: 4) {
-                                    Image(systemName: downloadQueue.isPaused ? "play.fill" : "pause.fill")
-                                    Text(downloadQueue.isPaused ? "Resume" : "Pause")
-                                        .font(.caption)
-                                }
-                            }
-                            .buttonStyle(.bordered)
-                            .foregroundColor(downloadQueue.isPaused ? .orange : .primary)
-                            .help(downloadQueue.isPaused ? "Resume queue processing" : "Pause queue processing")
-                            .accessibilityLabel(downloadQueue.isPaused ? "Resume Queue" : "Pause Queue")
-                        }
-                        
-                        // Import menu button
-                        Menu {
-                            Button(action: {
-                                Task {
-                                    await importURLsFromFile()
-                                }
-                            }) {
-                                Label("Import from Text/CSV File...", systemImage: "doc.text")
-                            }
-                            .help("Import URLs from a text or CSV file")
-                            
-                            Button(action: {
-                                showingRSSImport = true
-                            }) {
-                                Label("Import from RSS Feed...", systemImage: "dot.radiowaves.left.and.right")
-                            }
-                            .help("Import videos from an RSS feed")
-                        } label: {
-                            Image(systemName: "square.and.arrow.down")
-                        }
-                        .menuStyle(.borderlessButton)
-                        .frame(width: 24)
-                        .help("Import URLs")
-                        .accessibilityLabel("Import Menu")
-                        .accessibilityHint("Import URLs from various sources")
-                    }
-                    
-                    // Enhanced Progress Bar
-                    if !downloadQueue.items.isEmpty {
-                        EnhancedProgressBar(queue: downloadQueue)
-                            .frame(height: 24)
-                            .padding(.vertical, 4)
-                    }
-                    
-                    // Status message
-                    HStack {
-                        if isLoading {
-                            ProgressView()
-                                .scaleEffect(0.7)
-                        }
-                        if downloadQueue.isPaused {
-                            Image(systemName: "pause.circle.fill")
-                                .foregroundColor(.orange)
-                                .font(.caption)
-                        }
-                        Text(downloadQueue.isPaused ? "Queue is paused" : statusMessage)
-                            .font(.caption)
-                            .foregroundColor(downloadQueue.isPaused ? .orange : .secondary)
-                        Spacer()
+                VStack(spacing: 0) {
+                    if preferences.privateMode && preferences.privateModeShowIndicator { privateBanner }
+                    linkBar
+                    Divider()
+                    if downloadQueue.items.isEmpty {
+                        emptyState
+                    } else {
+                        EnhancedQueueView(queue: downloadQueue, selectedItem: $selectedQueueItem)
                     }
                 }
-                .padding()
-                .background(themeManager.colors.background)
-                
-                Divider()
-                
-                // Download queue
-                EnhancedQueueView(
-                    queue: downloadQueue,
-                    selectedItem: $selectedQueueItem
-                )
-                .onChange(of: selectedQueueItem) { oldValue, newValue in
-                    // Clear history selection when queue item is selected
-                    if newValue != nil {
-                        selectedHistoryItem = nil
-                    }
-                }
-                
-                Divider()
-                
-                // Media control toolbar
-                MediaControlBar(
-                    queue: downloadQueue,
-                    downloadHistory: downloadHistory
-                )
-                .frame(height: 44)
-            }
-            .frame(minWidth: 400)
-            .background(themeManager.colors.background)
+                .frame(minWidth: 450)
 
-            // Toggle button for details panel (invisible but functional)
-            VStack {
-                Spacer()
-                Button(action: {
-                    // PERFORMANCE FIX: Simpler animation
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        showDetailsPanel.toggle()
-                        // Resize window to accommodate panel
-                        resizeWindowForPanels(showHistory: showHistoryPanel, showDetails: showDetailsPanel)
-                    }
-                }) {
-                    Color.clear
-                        .frame(width: 10, height: 100)
-                        .contentShape(Rectangle())
+                if showDetails {
+                    Divider()
+                    VideoDetailsPanel(item: selectedQueueItem, historyItem: selectedHistoryItem)
+                        .id("\(selectedQueueItem?.id.uuidString ?? "")-\(selectedHistoryItem?.videoId ?? "")")
+                        .frame(width: detailsWidth)
                 }
-                .buttonStyle(.plain)
-                .help("Toggle Details Panel")
-                .accessibilityLabel("Toggle Details Panel")
-                .accessibilityHint("Shows or hides the video details panel")
-                Spacer()
             }
-            
-            // Details panel on the right with smoother animation
-            if showDetailsPanel {
-                Divider()
-                
-                VideoDetailsPanel(item: selectedQueueItem, historyItem: selectedHistoryItem)
-                    .id("\(selectedQueueItem?.id.uuidString ?? "")-\(selectedHistoryItem?.videoId ?? "")") // Force refresh on selection change
-                    .frame(width: 350)
-                    // PERFORMANCE FIX: Simplified animation
-                    .transition(.move(edge: .trailing))
-                    .animation(.easeInOut(duration: 0.2), value: showDetailsPanel)
-            }
-        }
-            
-            // Dev Tools Panel (bottom)
+
             DevToolsPanel(isExpanded: $showDevTools)
-                .animation(.easeInOut(duration: 0.2), value: showDevTools)
-            
-            // Status Bar (always visible at bottom)
             StatusBar(
+                showHistory: $showHistory,
+                showDetails: $showDetails,
                 showDevTools: $showDevTools,
                 showNotifications: $showNotifications
             )
         }
         .background(themeManager.colors.background)
-        .frame(minWidth: {
-            var width = 450  // Base width for main content
-            if showHistoryPanel { width += Int(historyPanelWidth) }
-            if showDetailsPanel { width += 350 }
-            return CGFloat(width)
-        }(), minHeight: 600)
+        .frame(
+            minWidth: 450 + (showHistory ? historyWidth : 0) + (showDetails ? detailsWidth : 0),
+            minHeight: 480
+        )
+        .overlay {
+            if isDropTarget {
+                Rectangle().strokeBorder(Color.accentColor, lineWidth: 3).allowsHitTesting(false)
+            }
+        }
         .overlay(alignment: .bottomLeading) {
             if showNotifications {
                 NotificationsPanel(isShowing: $showNotifications)
-                    .frame(width: 400, height: 500)
+                    .frame(width: 400, height: 420)
                     .background(themeManager.colors.background)
                     .clipShape(RoundedRectangle(cornerRadius: 10))
-                    .shadow(color: themeManager.colors.background.opacity(0.2), radius: 10, x: 0, y: 5)
-                    .offset(x: 60, y: -40) // Position above status bar, offset from left edge
-                    .transition(.asymmetric(
-                        insertion: .move(edge: .leading).combined(with: .opacity),
-                        removal: .move(edge: .leading).combined(with: .opacity)
-                    ))
-                    .zIndex(999)
+                    .shadow(radius: 10, y: 5)
+                    .offset(x: 12, y: -40)
             }
         }
-        .onAppear {
-            // Only start clipboard monitoring if auto-add is enabled
-            startClipboardMonitoring()
-            setupKeyboardShortcuts()
+        .dropDestination(for: URL.self) { urls, _ in
+            intake.add(urls.map(\.absoluteString).joined(separator: "\n"))
+        } isTargeted: { isDropTarget = $0 }
+        .onAppear { intake.watchClipboard(preferences.autoAddToQueue) }
+        .onDisappear { intake.watchClipboard(false) }
+        .onChange(of: preferences.autoAddToQueue) { _, enabled in intake.watchClipboard(enabled) }
+        .onChange(of: selectedQueueItem) { _, item in if item != nil { selectedHistoryItem = nil } }
+        .onChange(of: selectedHistoryItem) { _, item in if item != nil { selectedQueueItem = nil } }
+        .onReceive(NotificationCenter.default.publisher(for: .fetchaCommand)) { notification in
+            if let command = notification.object as? FetchaCommand { perform(command) }
         }
-        .onDisappear {
-            stopClipboardMonitoring()
-        }
-        .onChange(of: preferences.autoAddToQueue) { oldValue, newValue in
-            if newValue {
-                startClipboardMonitoring()
-            } else {
-                stopClipboardMonitoring()
-            }
-        }
-        // PERFORMANCE FIX: Remove window resize listener that causes constant updates
-        // .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResizeNotification)) { _ in
-        //     withAnimation(.easeInOut(duration: 0.2)) {
-        //         autoAdjustPanelWidth()
-        //     }
-        // }
-        .onAppear {
-            statusMessage = preferences.autoAddToQueue ? 
-                "Auto-queue enabled: Paste any URL to start downloading" : 
-                "Paste a video URL to get started"
-        }
-        .sheet(isPresented: $showingPlaylistConfirmation) {
-            if let playlistInfo = detectedPlaylistInfo {
+        .sheet(isPresented: Binding(get: { intake.playlist != nil }, set: { if !$0 { intake.playlist = nil } })) {
+            if let list = intake.playlist {
                 PlaylistConfirmationView(
-                    playlistInfo: playlistInfo,
-                    onConfirm: { action in
-                        showingPlaylistConfirmation = false
-                        handlePlaylistAction(action, url: urlString, playlistInfo: playlistInfo)
-                    },
-                    onCancel: {
-                        showingPlaylistConfirmation = false
-                        isLoading = false
-                        statusMessage = "Playlist cancelled"
-                        urlString = ""
-                    }
+                    playlistInfo: list,
+                    onConfirm: { intake.resolvePlaylist(list, action: $0) },
+                    onCancel: { intake.resolvePlaylist(list, action: .cancel) }
                 )
             }
         }
-        .sheet(isPresented: $showingBatchImportResult) {
-            if let result = batchImportResult {
+        .sheet(isPresented: Binding(get: { batchImport != nil }, set: { if !$0 { batchImport = nil } })) {
+            if let result = batchImport {
                 BatchImportResultView(
                     result: result,
                     onConfirm: {
-                        showingBatchImportResult = false
-                        processBatchImport(result.validURLs)
+                        batchImport = nil
+                        intake.addImported(result.validURLs)
                     },
-                    onCancel: {
-                        showingBatchImportResult = false
-                        statusMessage = "Import cancelled"
-                    }
+                    onCancel: { batchImport = nil }
                 )
             }
         }
@@ -388,9 +125,7 @@ struct ContentView: View {
                 rssURL: $rssURL,
                 onImport: { url in
                     showingRSSImport = false
-                    Task {
-                        await importRSSFeed(url)
-                    }
+                    Task { await loadFeed(url) }
                 },
                 onCancel: {
                     showingRSSImport = false
@@ -398,621 +133,172 @@ struct ContentView: View {
                 }
             )
         }
-        .sheet(isPresented: $showingRSSPreview) {
+        .sheet(isPresented: Binding(get: { rssFeed != nil }, set: { if !$0 { rssFeed = nil } })) {
             if let feed = rssFeed {
                 RSSImportPreviewView(
                     feed: feed,
                     onImport: { urls in
-                        showingRSSPreview = false
-                        processRSSImport(urls)
-                    },
-                    onCancel: {
-                        showingRSSPreview = false
                         rssFeed = nil
-                    }
+                        intake.addImported(urls)
+                    },
+                    onCancel: { rssFeed = nil }
                 )
             }
         }
     }
-    
-    // MARK: - Helper Functions
-    
-    private func handlePlaylistAction(_ action: PlaylistConfirmationView.PlaylistAction, url: String, playlistInfo: PlaylistConfirmationView.PlaylistInfo) {
-        switch action {
-        case .downloadAll:
-            addPlaylistToQueue(url: url, downloadAll: true)
-        case .downloadRange(let start, let end):
-            addPlaylistToQueue(url: url, downloadAll: true, range: (start: start, end: end))
-        case .downloadSingle:
-            addPlaylistToQueue(url: url, downloadAll: false)
-        case .cancel:
-            statusMessage = "Cancelled"
-            urlString = ""
-        }
-    }
-    
-    // MARK: - Keyboard Shortcuts
-    private func setupKeyboardShortcuts() {
-        NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            // Alt+Cmd+I for Dev Tools
-            if event.modifierFlags.contains([.option, .command]) && event.charactersIgnoringModifiers == "i" {
-                withAnimation(.easeInOut(duration: 0.2)) {
-                    showDevTools.toggle()
+
+    // MARK: - Pieces
+
+    private var linkBar: some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 8) {
+                TextField("Paste one or more links", text: $urlString)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit(submit)
+
+                Button(action: intake.pasteFromClipboard) {
+                    Label("Paste", systemImage: "doc.on.clipboard.fill")
                 }
-                return nil
-            }
-            // Escape to close notifications
-            if event.keyCode == 53 && showNotifications {
-                showNotifications = false
-                return nil
-            }
-            return event
-        }
-    }
-    
-    // MARK: - Clipboard Monitoring (Performance Optimized)
-    
-    private func startClipboardMonitoring() {
-        guard preferences.autoAddToQueue else { return }
-        
-        // Stop any existing timer
-        stopClipboardMonitoring()
-        
-        // Create timer that checks every 2 seconds (was 0.5s)
-        let timer = Timer.publish(every: 2.0, on: .main, in: .common)
-        pasteboardTimer = timer
-        timerCancellable = timer
-            .autoconnect()
-            .sink { _ in
-                self.checkClipboardForURL()
-            }
-    }
-    
-    private func stopClipboardMonitoring() {
-        timerCancellable?.cancel()
-        timerCancellable = nil
-        pasteboardTimer = nil
-    }
-    
-    private func checkClipboardForURL() {
-        // No longer need guard since timer only runs when enabled
-        // guard preferences.autoAddToQueue else { return }
-        
-        // Already on main thread from Timer.publish
-        if let clipboard = NSPasteboard.general.string(forType: .string),
-           clipboard != lastClipboard,
-           isValidURL(clipboard) {
-            lastClipboard = clipboard
-            let url = clipboard.trimmingCharacters(in: .whitespacesAndNewlines)
-            
-            if !downloadQueue.items.contains(where: { $0.url == url }) {
-                urlString = ""
-                if preferences.skipMetadataFetch {
-                    quickAddToQueueWithURL(url)
-                } else {
-                    fetchAndAutoAddWithURL(url)
-                }
-            }
-        }
-    }
-    
-    private func isValidURL(_ string: String) -> Bool {
-        let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return false }
-        
-        let patterns = [
-            "^https?://",
-            "^(www\\.)?youtube\\.com",
-            "^(www\\.)?youtu\\.be",
-            "^(www\\.)?vimeo\\.com",
-            "^(www\\.)?twitter\\.com",
-            "^(www\\.)?x\\.com"
-        ]
-        
-        return patterns.contains { pattern in
-            trimmed.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
-        }
-    }
-    
-    private func handleURLSubmit() {
-        guard !urlString.isEmpty else { return }
-        
-        let url = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard isValidURL(url) else {
-            statusMessage = "Invalid URL format"
-            return
-        }
-        
-        if downloadQueue.items.contains(where: { $0.url == url }) {
-            statusMessage = "URL already in queue"
-            return
-        }
-        
-        isLoading = true
-        statusMessage = "Checking URL..."
-        
-        Task {
-            do {
-                // First check if it's a playlist
-                let playlistCheck = try await ytdlpService.checkForPlaylist(urlString: url)
-                
-                if playlistCheck.isPlaylist {
-                    // Handle playlist based on preference
-                    await MainActor.run {
-                        handlePlaylistURL(url: url, videoCount: playlistCheck.count)
+                .buttonStyle(.borderedProminent)
+                .help("Add the copied link to the queue")
+
+                qualityMenu
+
+                if !downloadQueue.items.isEmpty {
+                    Button(action: downloadQueue.togglePause) {
+                        Image(systemName: downloadQueue.isPaused ? "play.fill" : "pause.fill")
                     }
-                } else {
-                    // Handle single video as before
-                    let info = try await ytdlpService.fetchMetadata(for: url)
-                    await MainActor.run {
-                        self.videoInfo = info
-                        self.isLoading = false
-                        
-                        if preferences.autoAddToQueue || preferences.skipMetadataFetch {
-                            downloadQueue.addToQueue(url: url, format: info.bestFormat, videoInfo: info)
-                            statusMessage = "Added to queue: \(info.title)"
-                            urlString = ""
-                            videoInfo = nil
-                        } else {
-                            statusMessage = "Select format and quality"
-                            selectedFormat = info.bestFormat
-                        }
-                    }
-                }
-            } catch {
-                await MainActor.run {
-                    self.isLoading = false
-                    self.statusMessage = ErrorMessageFormatter.formatMetadataError(error)
+                    .help(downloadQueue.isPaused ? "Resume the queue" : "Pause the queue")
+                    .accessibilityLabel(downloadQueue.isPaused ? "Resume Queue" : "Pause Queue")
                 }
             }
-        }
-    }
-    
-    private func handlePlaylistURL(url: String, videoCount: Int?) {
-        statusMessage = "Playlist detected (\(videoCount ?? 0) videos)"
-        
-        // Check user preference for playlist handling
-        switch preferences.playlistHandling {
-        case "ask":
-            // Show confirmation dialog
-            isLoading = true
-            Task {
-                do {
-                    let playlistInfo = try await ytdlpService.fetchPlaylistInfo(
-                        urlString: url,
-                        limit: min(preferences.playlistLimit, 100)
-                    )
-                    await MainActor.run {
-                        self.detectedPlaylistInfo = playlistInfo
-                        self.showingPlaylistConfirmation = true
-                        self.isLoading = false
-                    }
-                } catch {
-                    await MainActor.run {
-                        self.isLoading = false
-                        self.statusMessage = ErrorMessageFormatter.formatPlaylistError(error)
-                    }
-                }
+
+            if downloadQueue.items.contains(where: { $0.status == .downloading }) {
+                EnhancedProgressBar(queue: downloadQueue).frame(height: 24).padding(.vertical, 4)
             }
-            
-        case "all":
-            // Automatically download all videos
-            addPlaylistToQueue(url: url, downloadAll: true)
-            
-        case "single":
-            // Just download the first video
-            addPlaylistToQueue(url: url, downloadAll: false)
-            
-        default:
-            statusMessage = "Unknown playlist handling preference"
-        }
-    }
-    
-    private func addPlaylistToQueue(url: String, downloadAll: Bool, range: (start: Int, end: Int)? = nil) {
-        isLoading = true
-        statusMessage = downloadAll ? "Adding playlist to queue..." : "Adding first video..."
-        
-        Task {
-            do {
-                let playlistInfo = try await ytdlpService.fetchPlaylistInfo(
-                    urlString: url,
-                    limit: downloadAll ? preferences.playlistLimit : 1
-                )
-                
-                await MainActor.run {
-                    var videosToAdd = playlistInfo.videos
-                    
-                    // Apply range if specified
-                    if let range = range {
-                        let startIdx = max(0, range.start - 1)
-                        let endIdx = range.end > 0 ? min(range.end, videosToAdd.count) : videosToAdd.count
-                        videosToAdd = Array(videosToAdd[startIdx..<endIdx])
-                    }
-                    
-                    // Apply reverse order if needed
-                    if preferences.reversePlaylist {
-                        videosToAdd.reverse()
-                    }
-                    
-                    // Filter out duplicates if needed
-                    if preferences.skipDuplicates {
-                        videosToAdd = videosToAdd.filter { video in
-                            !downloadHistory.hasDownloaded(url: video.webpage_url)
-                        }
-                    }
-                    
-                    // Add videos to queue
-                    var addedCount = 0
-                    for video in videosToAdd {
-                        // Fetch full metadata for each video
-                        Task {
-                            do {
-                                let fullInfo = try await ytdlpService.fetchMetadata(for: video.webpage_url)
-                                await MainActor.run {
-                                    downloadQueue.addToQueue(
-                                        url: video.webpage_url,
-                                        format: fullInfo.bestFormat,
-                                        videoInfo: fullInfo
-                                    )
-                                }
-                            } catch {
-                                print("Failed to fetch metadata for \(video.title): \(error)")
-                            }
-                        }
-                        addedCount += 1
-                    }
-                    
-                    statusMessage = "Added \(addedCount) videos to queue"
-                    urlString = ""
-                    isLoading = false
-                }
-            } catch {
-                await MainActor.run {
-                    self.isLoading = false
-                    self.statusMessage = ErrorMessageFormatter.formatPlaylistError(error)
-                }
+
+            HStack(spacing: 6) {
+                if intake.lookupsInProgress > 0 { ProgressView().controlSize(.small) }
+                Text(statusMessage)
+                    .font(.caption)
+                    .foregroundColor(downloadQueue.isPaused ? .orange : .secondary)
+                    .lineLimit(3)
+                    .textSelection(.enabled)
+                Spacer()
             }
         }
+        .padding()
     }
-    
-    private func fetchAndAutoAddWithURL(_ url: String) {
-        isLoading = true
-        statusMessage = "Auto-adding from clipboard..."
-        
-        Task {
-            do {
-                let info = try await ytdlpService.fetchMetadata(for: url)
-                await MainActor.run {
-                    downloadQueue.addToQueue(url: url, format: info.bestFormat, videoInfo: info)
-                    statusMessage = "Auto-added: \(info.title)"
-                    isLoading = false
+
+    /// The two choices people actually change between downloads, in one menu.
+    private var qualityMenu: some View {
+        Menu {
+            Picker("Quality", selection: Binding(
+                get: { preferences.downloadAudio ? "audio" : preferences.defaultVideoQuality },
+                set: { choice in
+                    preferences.downloadAudio = choice == "audio"
+                    if choice != "audio" { preferences.defaultVideoQuality = choice }
                 }
-            } catch {
-                await MainActor.run {
-                    statusMessage = ErrorMessageFormatter.formatDownloadError(error)
-                    isLoading = false
+            )) {
+                ForEach(["best", "2160p", "1440p", "1080p", "720p", "480p", "360p", "worst"], id: \.self) { key in
+                    Text(preferences.qualityOptions[key] ?? key).tag(key)
                 }
+                Text("Audio Only").tag("audio")
             }
+            .pickerStyle(.inline)
+        } label: {
+            Text(preferences.downloadAudio ? "Audio Only"
+                 : preferences.qualityOptions[preferences.defaultVideoQuality] ?? preferences.defaultVideoQuality)
+        }
+        .fixedSize()
+        .help("Applies to downloads that start from now on")
+    }
+
+    private var emptyState: some View {
+        VStack(spacing: 12) {
+            Image(systemName: "arrow.down.circle")
+                .font(.system(size: 44))
+                .foregroundColor(.secondary)
+            Text(preferences.autoAddToQueue ? "Copy a link. That's it." : "Paste a link to begin.")
+                .font(.title2)
+            Text(preferences.autoAddToQueue
+                 ? "Fetcha notices links you copy and downloads them. You can also paste, or drop a link here."
+                 : "You can also drop a link here.")
+                .font(.callout)
+                .foregroundColor(.secondary)
+                .multilineTextAlignment(.center)
+            Toggle("Download links as soon as I copy them", isOn: $preferences.autoAddToQueue)
+                .toggleStyle(.switch)
+                .controlSize(.small)
+        }
+        .padding(30)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var privateBanner: some View {
+        Label("Private Mode: history is not saved", systemImage: "lock.shield.fill")
+            .font(.caption)
+            .foregroundColor(.orange)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(Color.orange.opacity(0.1))
+    }
+
+    private var statusMessage: String {
+        if downloadQueue.isPaused { return "The queue is paused" }
+        if let importMessage { return importMessage }
+        return intake.message
+    }
+
+    // MARK: - Actions
+
+    private func submit() {
+        importMessage = nil
+        if intake.add(urlString) { urlString = "" }
+    }
+
+    private func perform(_ command: FetchaCommand) {
+        switch command {
+        case .paste: intake.pasteFromClipboard()
+        case .toggleHistory: showHistory.toggle()
+        case .toggleDetails: showDetails.toggle()
+        case .toggleDevTools: showDevTools.toggle()
+        case .importFile: Task { await importFile() }
+        case .importFeed: showingRSSImport = true
         }
     }
-    
-    private func autoAdjustPanelWidth() {
-        // Get current window 
-        guard let window = NSApplication.shared.windows.first else { return }
-        
-        // Calculate required width
-        var requiredWidth: CGFloat = 450  // Base width for main content
-        if showHistoryPanel { requiredWidth += historyPanelWidth }
-        if showDetailsPanel { requiredWidth += 350 }
-        
-        // If window is too small, resize it to fit
-        if window.frame.width < requiredWidth {
-            var newFrame = window.frame
-            newFrame.size.width = requiredWidth
-            // Adjust origin to keep window centered
-            newFrame.origin.x -= (requiredWidth - window.frame.width) / 2
-            window.setFrame(newFrame, display: true, animate: true)
-        }
-        
-        // Adjust panel widths based on new window size
-        let windowWidth = window.frame.width
-        if windowWidth < 1200 {
-            // Smaller window - use minimum panel widths
-            historyPanelWidth = 250
-        } else {
-            // Larger window - proportional panel widths
-            historyPanelWidth = min(350, windowWidth * 0.25)
-        }
-    }
-    
-    private func resizeWindowForPanels(showHistory: Bool, showDetails: Bool) {
-        guard let window = NSApplication.shared.windows.first else { return }
-        
-        // Calculate new required width
-        var requiredWidth: CGFloat = 450  // Base width
-        if showHistory { requiredWidth += historyPanelWidth }
-        if showDetails { requiredWidth += 350 }
-        
-        // Animate window resize
-        var newFrame = window.frame
-        let widthDiff = requiredWidth - window.frame.width
-        newFrame.size.width = requiredWidth
-        
-        // Adjust position to keep window reasonably centered
-        if showHistory && !showDetails {
-            // Opening left panel - expand left
-            newFrame.origin.x -= widthDiff
-        } else if !showHistory && showDetails {
-            // Opening right panel - keep position
-        } else {
-            // Opening both or changing - center expansion
-            newFrame.origin.x -= widthDiff / 2
-        }
-        
-        window.setFrame(newFrame, display: true, animate: true)
-    }
-    
-    private func quickAddToQueueWithURL(_ url: String) {
-        let placeholderInfo = VideoInfo(
-            title: "Loading...",
-            uploader: nil,
-            duration: nil,
-            webpage_url: url,
-            thumbnail: nil,
-            formats: nil,
-            description: nil,
-            upload_date: nil,
-            timestamp: nil,
-            view_count: nil,
-            like_count: nil,
-            channel_id: nil,
-            uploader_id: nil,
-            uploader_url: nil
-        )
-        
-        downloadQueue.addToQueue(url: url, format: nil, videoInfo: placeholderInfo)
-        statusMessage = "Quick-added to queue (metadata loading...)"
-        
-        Task {
-            if downloadQueue.items.contains(where: { $0.url == url }) {
-                if let _ = try? await ytdlpService.fetchMetadata(for: url) {
-                    await MainActor.run {
-                        // FUTURE: Phase 5 - Update queue item with fetched metadata
-                        // This would need to be implemented in DownloadQueue
-                        // Would update the placeholder "Loading..." with real title
-                        // Integration point for background metadata updates
-                    }
-                }
-            }
-        }
-    }
-    
-    private func pasteAndProcess() {
-        // Already on main thread in SwiftUI
-        if let clipboard = NSPasteboard.general.string(forType: .string) {
-            urlString = clipboard.trimmingCharacters(in: .whitespacesAndNewlines)
-            handleURLSubmit()
-        } else {
-            statusMessage = "No URL found in clipboard"
-        }
-    }
-    
-    private func addToQueue() {
-        guard let info = videoInfo else { return }
-        let format = selectedFormat ?? info.bestFormat
-        
-        downloadQueue.addToQueue(url: info.webpage_url, format: format, videoInfo: info)
-        statusMessage = "Added to queue: \(info.title)"
-        urlString = ""
-        videoInfo = nil
-        selectedFormat = nil
-    }
-    
-    private func openPreferencesWindow() {
-        // Check if preferences window already exists and is visible
-        if let existingWindow = preferencesWindow, existingWindow.isVisible {
-            existingWindow.makeKeyAndOrderFront(nil)
-            return
-        }
-        
-        // Create new preferences window
-        let prefsView = PreferencesView()
-        let hostingController = NSHostingController(rootView: prefsView)
-        let window = NSWindow(contentViewController: hostingController)
-        window.title = "Preferences"
-        window.setContentSize(NSSize(width: 700, height: 500))
-        window.styleMask = [.titled, .closable]
-        window.makeKeyAndOrderFront(nil)
-        
-        // Store reference to window
-        preferencesWindow = window
-        
-        // Clean up reference when window closes
-        NotificationCenter.default.addObserver(
-            forName: NSWindow.willCloseNotification,
-            object: window,
-            queue: .main
-        ) { _ in
-            self.preferencesWindow = nil
-        }
-    }
-    
-    // MARK: - Batch Import Functions
-    
-    private func importURLsFromFile() async {
-        if let fileURL = await BatchImportService.shared.showImportDialog() {
-            do {
-                let result = try BatchImportService.shared.importURLs(from: fileURL)
-                await MainActor.run {
-                    self.batchImportResult = result
-                    self.showingBatchImportResult = true
-                    
-                    if result.validURLs.isEmpty {
-                        statusMessage = "No valid URLs found in file"
-                    } else {
-                        statusMessage = "Found \(result.validURLs.count) URLs to import"
-                    }
-                }
-            } catch {
-                await MainActor.run {
-                    statusMessage = "Failed to import file: \(error.localizedDescription)"
-                }
-            }
-        }
-    }
-    
-    private func processBatchImport(_ urls: [String]) {
-        isLoading = true
-        statusMessage = "Adding \(urls.count) URLs to queue..."
-        
-        var addedCount = 0
-        var skippedCount = 0
-        
-        for url in urls {
-            // Skip if already in queue
-            if downloadQueue.items.contains(where: { $0.url == url }) {
-                skippedCount += 1
-                continue
-            }
-            
-            // Skip if already downloaded (based on preferences)
-            if preferences.skipDuplicates && downloadHistory.hasDownloaded(url: url) {
-                skippedCount += 1
-                continue
-            }
-            
-            addedCount += 1
-            
-            // Quick add with placeholder info
-            let placeholderInfo = VideoInfo(
-                title: "Loading... (\(URL(string: url)?.host ?? "Unknown"))",
-                uploader: nil,
-                duration: nil,
-                webpage_url: url,
-                thumbnail: nil,
-                formats: nil,
-                description: nil,
-                upload_date: nil,
-                timestamp: nil,
-                view_count: nil,
-                like_count: nil,
-                channel_id: nil,
-                uploader_id: nil,
-                uploader_url: nil
-            )
-            
-            downloadQueue.addToQueue(url: url, format: nil, videoInfo: placeholderInfo)
-            
-            // Fetch metadata in background
-            Task {
-                if let metadata = try? await ytdlpService.fetchMetadata(for: url) {
-                    await MainActor.run {
-                        // Update queue item with real metadata
-                        if let index = downloadQueue.items.firstIndex(where: { $0.url == url }) {
-                            downloadQueue.items[index].videoInfo = metadata
-                        }
-                    }
-                }
-            }
-        }
-        
-        isLoading = false
-        
-        if skippedCount > 0 {
-            statusMessage = "Added \(addedCount) URLs, skipped \(skippedCount) duplicates"
-        } else {
-            statusMessage = "Added \(addedCount) URLs to queue"
-        }
-    }
-    
-    // MARK: - RSS Import Functions
-    
-    private func importRSSFeed(_ urlString: String) async {
-        isLoading = true
-        statusMessage = "Loading RSS feed..."
-        
+
+    private func importFile() async {
+        importMessage = nil
+        guard let file = await BatchImportService.shared.showImportDialog() else { return }
         do {
-            let feed = try await RSSFeedParser.parseFeed(from: urlString)
-            await MainActor.run {
-                self.rssFeed = feed
-                self.showingRSSPreview = true
-                self.isLoading = false
-                self.statusMessage = "Found \(feed.videoItems.count) videos in RSS feed"
-            }
+            batchImport = try BatchImportService.shared.importURLs(from: file)
         } catch {
-            await MainActor.run {
-                self.isLoading = false
-                self.statusMessage = "Failed to load RSS feed: \(error.localizedDescription)"
-            }
+            importMessage = "Could not read that file: \(error.localizedDescription)"
         }
     }
-    
-    private func processRSSImport(_ urls: [String]) {
-        guard !urls.isEmpty else { return }
-        
-        isLoading = true
-        statusMessage = "Adding \(urls.count) videos from RSS feed..."
-        
-        var addedCount = 0
-        var skippedCount = 0
-        
-        for url in urls {
-            // Skip if already in queue
-            if downloadQueue.items.contains(where: { $0.url == url }) {
-                skippedCount += 1
-                continue
-            }
-            
-            // Skip if already downloaded (based on preferences)
-            if preferences.skipDuplicates && downloadHistory.hasDownloaded(url: url) {
-                skippedCount += 1
-                continue
-            }
-            
-            addedCount += 1
-            
-            // Quick add with placeholder info
-            let placeholderInfo = VideoInfo(
-                title: "Loading... (RSS Import)",
-                uploader: nil,
-                duration: nil,
-                webpage_url: url,
-                thumbnail: nil,
-                formats: nil,
-                description: nil,
-                upload_date: nil,
-                timestamp: nil,
-                view_count: nil,
-                like_count: nil,
-                channel_id: nil,
-                uploader_id: nil,
-                uploader_url: nil
-            )
-            
-            downloadQueue.addToQueue(url: url, format: nil, videoInfo: placeholderInfo)
-            
-            // Fetch metadata in background
-            Task {
-                if let metadata = try? await ytdlpService.fetchMetadata(for: url) {
-                    await MainActor.run {
-                        // Update queue item with real metadata
-                        if let index = downloadQueue.items.firstIndex(where: { $0.url == url }) {
-                            downloadQueue.items[index].videoInfo = metadata
-                        }
-                    }
-                }
-            }
-        }
-        
-        isLoading = false
-        rssFeed = nil
-        
-        if skippedCount > 0 {
-            statusMessage = "Added \(addedCount) videos from RSS, skipped \(skippedCount) duplicates"
-        } else {
-            statusMessage = "Added \(addedCount) videos from RSS feed"
+
+    private func loadFeed(_ url: String) async {
+        importMessage = "Loading the feed…"
+        do {
+            rssFeed = try await RSSFeedParser.parseFeed(from: url)
+            importMessage = nil
+        } catch {
+            importMessage = "Could not load that feed: \(error.localizedDescription)"
         }
     }
+}
+
+/// Menu commands the main window carries out.
+enum FetchaCommand {
+    case paste, toggleHistory, toggleDetails, toggleDevTools, importFile, importFeed
+
+    func send() { NotificationCenter.default.post(name: .fetchaCommand, object: self) }
+}
+
+extension Notification.Name {
+    static let fetchaCommand = Notification.Name("FetchaCommand")
 }
 
 // RSS Import Dialog

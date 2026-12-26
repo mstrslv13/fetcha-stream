@@ -147,7 +147,6 @@ struct QueueItemRow: View {
     let queue: DownloadQueue  // PERFORMANCE FIX: Don't observe queue, only item
     let isSelected: Bool
     @State private var showingFormatPicker = false
-    @State private var showingFormatError = false
     // PERFORMANCE FIX: Access preferences statically instead of observing
     private var preferences: AppPreferences { AppPreferences.shared }
     
@@ -469,31 +468,8 @@ struct QueueItemRow: View {
                 }
             }
         }
-        .onChange(of: item.errorMessage) { oldValue, newValue in
-            // Automatically show format picker if manual selection is required
-            if let error = newValue,
-               preferences.preferManualFormatSelection && 
-               (error.contains("please select manually") || 
-                error.contains("manual selection required")) {
-                showingFormatError = true
-            }
-        }
         .sheet(isPresented: $showingFormatPicker) {
             FormatPickerSheet(item: item)
-        }
-        .sheet(isPresented: $showingFormatError) {
-            FormatErrorDialog(
-                videoInfo: item.videoInfo,
-                availableFormats: item.videoInfo.formats ?? [],
-                selectedFormat: Binding(
-                    get: { item.format },
-                    set: { newFormat in
-                        if let format = newFormat {
-                            queue.retryWithFormat(item, format: format)
-                        }
-                    }
-                )
-            )
         }
     }
 }

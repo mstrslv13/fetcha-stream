@@ -163,7 +163,7 @@ struct FileHistoryList: View {
                         isSelected: selectedItem?.videoId == item.videoId,
                         onSelect: {
                             selectedItem = item
-                            // Notify MediaControlBar of selection
+                            // Announce the selection
                             NotificationCenter.default.post(
                                 name: NSNotification.Name("HistoryItemSelected"),
                                 object: nil,

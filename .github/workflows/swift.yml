@@ -28,3 +28,43 @@ jobs:
         -configuration Debug
         CODE_SIGNING_ALLOWED=NO
         build
+
+    - name: Check the engine
+      run: |
+        swiftc -o "$RUNNER_TEMP/engine-check" \
+          yt-dlp-MAX/Services/Engine/EngineTool.swift \
+          yt-dlp-MAX/Services/Engine/EngineLocator.swift \
+          yt-dlp-MAX/Services/Engine/EngineInstaller.swift \
+          yt-dlp-MAX/Services/Engine/QualitySelector.swift \
+          yt-dlp-MAX/Services/LinkFinder.swift \
+          ci/EngineCheck/main.swift
+        mkdir "$RUNNER_TEMP/www"
+        head -c 3000000 /dev/urandom > "$RUNNER_TEMP/www/clip.mp4"
+        python3 -m http.server 8765 --bind 127.0.0.1 --directory "$RUNNER_TEMP/www" &
+        sleep 2
+        "$RUNNER_TEMP/engine-check" http://127.0.0.1:8765/clip.mp4 \
+          "$(shasum -a 256 "$RUNNER_TEMP/www/clip.mp4" | cut -d' ' -f1)"
+
+    - name: Launch the app
+      run: |
+        defaults write com.github.mstrslv13.fetcha-stream HasCompletedOnboarding -bool true
+        build/Debug/yt-dlp-MAX.app/Contents/MacOS/yt-dlp-MAX &
+        app=$!
+        sleep 25
+        kill -0 $app
+        screencapture -x "$RUNNER_TEMP/main.png" || true
+        kill $app
+        defaults delete com.github.mstrslv13.fetcha-stream HasCompletedOnboarding
+        build/Debug/yt-dlp-MAX.app/Contents/MacOS/yt-dlp-MAX &
+        app=$!
+        sleep 20
+        kill -0 $app
+        screencapture -x "$RUNNER_TEMP/setup.png" || true
+        kill $app
+
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: screenshots
+        path: ${{ runner.temp }}/*.png
+        if-no-files-found: ignore

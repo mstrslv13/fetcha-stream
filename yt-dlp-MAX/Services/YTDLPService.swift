@@ -4,223 +4,35 @@ import SwiftUI
 
 class YTDLPService {
     private let preferences = AppPreferences.shared
-    private var hasShownFFmpegAlert = false
 
-    // MARK: - Tool resolution and process environment
+    // MARK: - Tools
 
-    /// The first yt-dlp release that can solve YouTube's JavaScript challenges with an
-    /// external runtime (Deno). Older releases lose most or all YouTube formats, which
-    /// surfaces as "Requested format is not available".
-    /// See https://github.com/yt-dlp/yt-dlp/issues/15012
-    private static let minimumYouTubeCapableVersion = "2025.11.12"
-
-    // Resolved once per app launch and shared by every YTDLPService instance.
-    private static var cachedYTDLPPath: String?
-    private static var cachedFFmpegPath: String?
-    private static var hasWarnedAboutOutdatedYTDLP = false
+    private static var hasReportedMissingFFmpeg = false
     private static var hasWarnedAboutMissingJSRuntime = false
 
-    /// The user's real home directory. Inside the App Sandbox, NSHomeDirectory() points at
-    /// the app container instead, which never holds user-installed tools.
-    private static var realHomeDirectory: String {
-        if let entry = getpwuid(getuid()), let directory = entry.pointee.pw_dir {
-            return String(cString: directory)
-        }
-        return NSHomeDirectory()
-    }
-
-    /// Directories that hold user-installed command-line tools on macOS. Apps launched from
-    /// Finder or the Dock do not inherit the shell's PATH (they get only the system
-    /// directories), so these have to be supplied explicitly.
-    private static var userToolDirectories: [String] {
-        let home = realHomeDirectory
-        return [
-            "/opt/homebrew/bin",      // Homebrew on Apple Silicon
-            "/usr/local/bin",         // Homebrew on Intel
-            "/opt/local/bin",         // MacPorts
-            "\(home)/.deno/bin",      // Deno's own installer
-            "\(home)/.local/bin",     // pip / pipx user installs
-            "\(home)/bin"
-        ]
-    }
-
-    /// Environment used for every yt-dlp invocation.
-    ///
-    /// yt-dlp locates its JavaScript runtime (Deno) and ffmpeg through PATH, so every call
-    /// must see the same PATH. Previously only the download call set PATH, so the metadata
-    /// call ran without Deno and received a different (much smaller) set of YouTube formats
-    /// than the download call, and format IDs chosen from the metadata could be missing at
-    /// download time.
-    static func toolEnvironment(prepending extraDirectories: [String] = []) -> [String: String] {
-        var environment = ProcessInfo.processInfo.environment
-        let inherited = (environment["PATH"] ?? "").split(separator: ":").map(String.init)
-        let system = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
-        var seen = Set<String>()
-        let directories = (extraDirectories + userToolDirectories + system + inherited)
-            .filter { !$0.isEmpty && seen.insert($0).inserted }
-        environment["PATH"] = directories.joined(separator: ":")
-        return environment
-    }
-
-    /// Environment for yt-dlp, with the directory of the selected yt-dlp searched first so a
-    /// JavaScript runtime installed next to it is found. The app bundle's own bin directory
-    /// is never prepended, because the bundled ffmpeg there may not be runnable.
-    private func ytdlpEnvironment() -> [String: String] {
-        var extra: [String] = []
-        if let path = Self.cachedYTDLPPath, !path.hasPrefix(Bundle.main.bundlePath) {
-            extra.append((path as NSString).deletingLastPathComponent)
-        }
-        return Self.toolEnvironment(prepending: extra)
-    }
-
-    /// Runs `path argument` and returns the first line of its output, or nil if the tool
-    /// cannot run. This rejects binaries that exist but cannot launch, such as an ffmpeg
-    /// linked against Homebrew libraries that have since been upgraded or removed.
-    private static func probeVersion(of path: String, argument: String, timeout: TimeInterval = 20) -> String? {
-        guard FileManager.default.isExecutableFile(atPath: path) else { return nil }
-
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: path)
-        process.arguments = [argument]
-        process.environment = toolEnvironment()
-
-        let outputPipe = Pipe()
-        process.standardOutput = outputPipe
-        process.standardError = FileHandle.nullDevice
-
-        let finished = DispatchSemaphore(value: 0)
-        process.terminationHandler = { _ in finished.signal() }
-
-        do {
-            try process.run()
-        } catch {
-            return nil
-        }
-
-        if finished.wait(timeout: .now() + timeout) == .timedOut {
-            process.terminate()
-            return nil
-        }
-
-        guard process.terminationReason == .exit, process.terminationStatus == 0 else {
-            return nil
-        }
-
-        let data = outputPipe.fileHandleForReading.readDataToEndOfFile()
-        let firstLine = String(data: data, encoding: .utf8)?
-            .split(whereSeparator: \.isNewline)
-            .first
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-        return firstLine ?? ""
-    }
-
-    /// Finds a working copy of a tool.
-    ///
-    /// Order: an explicit user choice, then user-installed copies (Homebrew, MacPorts, pip,
-    /// PATH), then the copy bundled inside the app. The bundled copy is deliberately last:
-    /// the user cannot update it, and an outdated yt-dlp stops working with YouTube. This
-    /// matches the order DependencyManager uses for the Preferences and onboarding screens,
-    /// and the Homebrew copy is the one DependencyUpdateChecker keeps up to date.
-    private static func findBinary(name: String, versionArgument: String, preferredPath: String?) -> (path: String, version: String)? {
-        var candidates: [String] = []
-        if let preferred = preferredPath, !preferred.isEmpty {
-            candidates.append(NSString(string: preferred).expandingTildeInPath)
-        }
-
-        let searchPath = toolEnvironment()["PATH"] ?? ""
-        candidates += searchPath.split(separator: ":").map { "\($0)/\(name)" }
-
-        // Bundled copy last. Look in Resources/bin and, in case the build flattened the
-        // folder, directly in Resources.
-        candidates += [
-            Bundle.main.path(forResource: name, ofType: nil, inDirectory: "bin"),
-            Bundle.main.path(forResource: name, ofType: nil)
-        ].compactMap { $0 }
-
-        var seen = Set<String>()
-        for path in candidates where seen.insert(path).inserted {
-            guard FileManager.default.fileExists(atPath: path) else { continue }
-
-            if let version = probeVersion(of: path, argument: versionArgument) {
-                let origin = path.hasPrefix(Bundle.main.bundlePath) ? "bundled" : "installed"
-                PersistentDebugLogger.shared.log(
-                    "Using \(origin) \(name)",
-                    level: .success,
-                    details: "Path: \(path)\nVersion: \(version)"
-                )
-                return (path, version)
-            }
-
-            PersistentDebugLogger.shared.log(
-                "Skipping \(name) that failed to run",
-                level: .warning,
-                details: "Path: \(path)"
-            )
-        }
-
-        return nil
-    }
-
-    // Find ffmpeg installation
-    private func findFFmpeg() -> String? {
-        if let cached = Self.cachedFFmpegPath {
-            return cached
-        }
-
-        let found = Self.findBinary(
-            name: "ffmpeg",
-            versionArgument: "-version",
-            preferredPath: preferences.ffmpegPath
-        )
-        Self.cachedFFmpegPath = found?.path
-        return found?.path
-    }
-
-    // Find yt-dlp installation
-    private func findYTDLP() -> String? {
-        if let cached = Self.cachedYTDLPPath {
-            return cached
-        }
-
-        guard let found = Self.findBinary(
-            name: "yt-dlp",
-            versionArgument: "--version",
-            preferredPath: UserDefaults.standard.string(forKey: "ManualYtdlpPath")
-        ) else {
-            return nil
-        }
-
-        Self.cachedYTDLPPath = found.path
-        warnIfYTDLPIsOutdated(version: found.version, path: found.path)
-        return found.path
-    }
-
     private func getYTDLPPath() throws -> String {
-        guard let path = findYTDLP() else {
-            throw YTDLPError.ytdlpNotFound
-        }
-        return path
+        guard let tool = EngineRegistry.shared.current(.ytdlp) else { throw YTDLPError.ytdlpNotFound }
+        return tool.path
     }
 
-    /// yt-dlp versions are dates (YYYY.MM.DD, optionally followed by a nightly build
-    /// number), so a plain string comparison orders them correctly.
-    private func warnIfYTDLPIsOutdated(version: String, path: String) {
-        guard version.range(of: #"^\d{4}\.\d{2}\.\d{2}"#, options: .regularExpression) != nil,
-              version < Self.minimumYouTubeCapableVersion,
-              !Self.hasWarnedAboutOutdatedYTDLP else {
-            return
-        }
-        Self.hasWarnedAboutOutdatedYTDLP = true
+    private func findFFmpeg() -> String? {
+        EngineRegistry.shared.current(.ffmpeg)?.path
+    }
 
-        let message = "yt-dlp \(version) is too old for YouTube (\(Self.minimumYouTubeCapableVersion) or newer is required). " +
-            "Update it with: brew upgrade yt-dlp"
-        PersistentDebugLogger.shared.log("Outdated yt-dlp", level: .warning, details: "\(message)\nPath: \(path)")
-        Task { @MainActor in
-            AppNotificationCenter.shared.addNotification(
-                type: .dependency,
-                title: "yt-dlp is out of date",
-                message: message
-            )
+    /// Arguments that let yt-dlp use the browser session the user selected.
+    private func cookieArguments() -> [String] {
+        switch preferences.cookieSource {
+        case "safari", "chrome", "brave", "firefox", "edge":
+            return ["--cookies-from-browser", preferences.cookieSource]
+        case "file":
+            if let path = UserDefaults.standard.string(forKey: "cookieFilePath"),
+               let validated = InputValidator.validateCookiePath(path) {
+                return ["--cookies", validated]
+            }
+            PersistentDebugLogger.shared.log("Cookie file validation failed", level: .warning)
+            return []
+        default:
+            return []
         }
     }
 
@@ -238,33 +50,10 @@ class YTDLPService {
                     type: .dependency,
                     title: "Deno is needed for YouTube",
                     message: "yt-dlp could not find a JavaScript runtime, so most YouTube formats are unavailable. " +
-                        "Install one with: brew install deno"
+                        "Open Preferences > Engine to install it."
                 )
             }
         }
-    }
-
-    /// Reads stdout and stderr concurrently until the process closes them. Reading one pipe
-    /// to the end before touching the other (or waiting for exit before reading either)
-    /// can deadlock once the unread pipe's buffer fills, and a single YouTube JSON dump is
-    /// far larger than a pipe buffer.
-    private static func drainPipes(output: Pipe, error: Pipe) -> (output: Data, error: Data) {
-        // A reference box rather than a captured `var`, because the dispatch closure may be
-        // @Sendable. The DispatchGroup wait orders the write before the read.
-        let errorResult = PipeReadResult()
-        let errorRead = DispatchGroup()
-        errorRead.enter()
-        DispatchQueue.global(qos: .utility).async {
-            errorResult.data = error.fileHandleForReading.readDataToEndOfFile()
-            errorRead.leave()
-        }
-        let outputData = output.fileHandleForReading.readDataToEndOfFile()
-        errorRead.wait()
-        return (outputData, errorResult.data)
-    }
-
-    private final class PipeReadResult: @unchecked Sendable {
-        var data = Data()
     }
 
     /// Builds a -f selector that tries the exact format the user picked first, then falls
@@ -291,675 +80,101 @@ class YTDLPService {
         return choices.joined(separator: "/")
     }
 
-    // Test if yt-dlp is installed and working
-    func getVersion() async throws -> String {
-        let ytdlpPath = try getYTDLPPath()  // This will find it or use cache
+    // MARK: - Looking up links
 
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: ytdlpPath)
-        process.arguments = ["--version"]
-        process.environment = ytdlpEnvironment()
-
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        
-        try process.run()
-        process.waitUntilExit()
-        
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        let output = String(data: data, encoding: .utf8) ?? "Unknown version"
-        
-        return output.trimmingCharacters(in: .whitespacesAndNewlines)
+    enum LookupResult {
+        case video(VideoInfo)
+        case playlist(PlaylistConfirmationView.PlaylistInfo)
     }
 
-    // Old download method - kept for compatibility but shouldn't be used
-    func downloadVideo(task: DownloadTask) async throws {
-        guard let ytdlpPath = findYTDLP() else {
-            PersistentDebugLogger.shared.log("yt-dlp not found in any standard location", level: .error)
-            throw YTDLPError.ytdlpNotFound
-        }
-        
-        PersistentDebugLogger.shared.log("Starting download for: \(task.videoInfo.title)", level: .info)
-        PersistentDebugLogger.shared.log("Using yt-dlp at: \(ytdlpPath)", level: .info)
-        
-        // Update the task state
-        await MainActor.run {
-            task.state = .preparing
-        }
-        
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: ytdlpPath)
-        
-        // Build the arguments for yt-dlp
-        var formatArg = task.selectedFormat.format_id
-        
-        // If this format needs audio merging, tell yt-dlp to grab audio too
-        if task.selectedFormat.needsAudioMerge {
-            // For Twitter/X videos, we need to be more specific about audio selection
-            if task.videoInfo.webpage_url.contains("twitter.com") || task.videoInfo.webpage_url.contains("x.com") {
-                // Twitter videos often need specific audio format selection
-                formatArg = "\(task.selectedFormat.format_id)+bestaudio[ext=mp4]/\(task.selectedFormat.format_id)+bestaudio/best"
-            } else {
-                // Standard approach for other sites
-                formatArg = "\(task.selectedFormat.format_id)+bestaudio"
-            }
-        }
-        
-        // Handle auto-increment for duplicate filenames if enabled
-        var outputPath = task.outputURL.path
-        if preferences.autoIncrementFilenames {
-            outputPath = getIncrementedFilePath(outputPath)
-            if outputPath != task.outputURL.path {
-                PersistentDebugLogger.shared.log(
-                    "Auto-increment for compatibility method", 
-                    level: .info, 
-                    details: "Using: \(outputPath)"
-                )
-            }
-        }
-        
-        var arguments = [
-            "-f", formatArg,                      // Format selection
-            "-o", outputPath,                     // Where to save the file
-            "--newline",                          // Output progress on separate lines
-            "--progress",                         // Show progress info
-            "--no-part",                          // Don't use .part files
-            "--merge-output-format", "mp4",      // Ensure mp4 output when merging
-            "--verbose",                          // Verbose output for debugging
-            task.videoInfo.webpage_url            // The URL to download
-        ]
-        
-        // Add --no-overwrites as additional safety if auto-increment is enabled
-        if preferences.autoIncrementFilenames {
-            arguments.insert("--no-overwrites", at: arguments.count - 1)
-        }
-        
-        process.arguments = arguments
-        
-        // Log the full command for debugging
-        _ = "\(ytdlpPath) \(arguments.joined(separator: " "))"
-        // Verbose command logging removed for performance
-        // PersistentDebugLogger.shared.log("Executing command", level: .command, details: fullCommand)
-        
-        // Set up pipes for output and errors separately
-        let outputPipe = Pipe()
-        let errorPipe = Pipe()
-        process.standardOutput = outputPipe
-        process.standardError = errorPipe
-        
-        PersistentDebugLogger.shared.log("Process pipes configured", level: .info)
-        
-        // Store the process so we can cancel it if needed
-        task.process = process
-        
-        // Read standard output
-        outputPipe.fileHandleForReading.readabilityHandler = { handle in
-            let data = handle.availableData
-            guard !data.isEmpty else { return }
-            
-            if let line = String(data: data, encoding: .utf8) {
-                let trimmedLine = line.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmedLine.isEmpty {
-                    // Filter verbose output
-                    if trimmedLine.contains("ERROR") {
-                        PersistentDebugLogger.shared.log("yt-dlp error", level: .error, details: trimmedLine)
-                    } else if trimmedLine.contains("WARNING") {
-                        PersistentDebugLogger.shared.log("yt-dlp warning", level: .warning, details: trimmedLine)
-                    } else if trimmedLine.contains("[download]") {
-                        // Parse progress but only log significant events
-                        self.parseProgress(line: trimmedLine, for: task)
-                        
-                        // Only log download milestones and state changes
-                        if trimmedLine.contains("Destination:") || 
-                           trimmedLine.contains("100%") || 
-                           trimmedLine.contains("has already been downloaded") ||
-                           trimmedLine.contains("Resuming download") {
-                            PersistentDebugLogger.shared.log("Download status", level: .info, details: trimmedLine)
-                        }
-                        // Skip verbose progress updates like "23.4% of ~ 21.73MiB at 317.41KiB/s"
-                    } else if trimmedLine.contains("[ffmpeg]") || trimmedLine.contains("[Merger]") {
-                        // Only log ffmpeg/merger start and completion
-                        if trimmedLine.contains("Merging formats") || 
-                           trimmedLine.contains("Deleting original file") ||
-                           trimmedLine.contains("Adding metadata") {
-                            PersistentDebugLogger.shared.log("Processing", level: .info, details: trimmedLine)
-                        }
-                        // Skip frame-by-frame ffmpeg output
-                    } else if trimmedLine.contains("[ExtractAudio]") {
-                        // Audio extraction is important
-                        PersistentDebugLogger.shared.log("Audio extraction", level: .info, details: trimmedLine)
-                    }
-                    // Removed verbose yt-dlp output logging for performance
-                }
-            }
-        }
-        
-        // Read stderr output (may contain debug info, not just errors)
-        errorPipe.fileHandleForReading.readabilityHandler = { handle in
-            let data = handle.availableData
-            guard !data.isEmpty else { return }
-            
-            if let errorLine = String(data: data, encoding: .utf8) {
-                let trimmedError = errorLine.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmedError.isEmpty {
-                    // Filter verbose stderr output
-                    if trimmedError.contains("ERROR") || trimmedError.contains("error:") {
-                        PersistentDebugLogger.shared.log("Error", level: .error, details: trimmedError)
-                    } else if trimmedError.contains("WARNING") {
-                        PersistentDebugLogger.shared.log("Warning", level: .warning, details: trimmedError)
-                    } else if trimmedError.contains("[debug]") {
-                        // Skip all debug output for performance
-                    } else if !trimmedError.contains("frame=") && 
-                              !trimmedError.contains("size=") && 
-                              !trimmedError.contains("time=") &&
-                              !trimmedError.contains("bitrate=") {
-                        // Skip other stderr output for performance
-                        // Only log if it's truly important
-                        if trimmedError.contains("failed") || trimmedError.contains("not found") {
-                            PersistentDebugLogger.shared.log("Info", level: .info, details: trimmedError)
-                        }
-                    }
-                }
-            }
-        }
-        
-        // Update state to downloading
-        await MainActor.run {
-            task.state = .downloading
-        }
-        
-        // Start the download with timeout
-        do {
-            // Process registration removed - handled internally
-            
-            try process.run()
-            PersistentDebugLogger.shared.log("Download process started", level: .success)
-            
-            // Create timeout task (10 minutes for downloads)
-            let timeoutTask = Task {
-                try await Task.sleep(nanoseconds: 600_000_000_000) // 10 minutes
-                
-                if process.isRunning {
-                    PersistentDebugLogger.shared.log(
-                        "Download timed out after 10 minutes",
-                        level: .error,
-                        details: "URL: \(task.videoInfo.webpage_url)"
-                    )
-                    process.terminate()
-                    await MainActor.run {
-                        task.state = .failed("Download timed out")
-                    }
-                }
-            }
-            
-            // Wait for process to complete
-            await withCheckedContinuation { continuation in
-                DispatchQueue.global().async {
-                    process.waitUntilExit()
-                    continuation.resume()
-                }
-            }
-            
-            // Cancel timeout if process completed
-            timeoutTask.cancel()
-            
-        } catch {
-            PersistentDebugLogger.shared.log("Failed to start download", level: .error, details: error.localizedDescription)
-            // Process cleanup handled internally
-            
-            // Clean up
-            outputPipe.fileHandleForReading.readabilityHandler = nil
-            errorPipe.fileHandleForReading.readabilityHandler = nil
-            process.cleanupPipes()
-            
-            throw error
-        }
-        
-        // Clean up after process completes
-        outputPipe.fileHandleForReading.readabilityHandler = nil
-        errorPipe.fileHandleForReading.readabilityHandler = nil
-        process.cleanupPipes()
-        // Process cleanup handled internally
-        
-        // Check if it succeeded
-        if process.terminationStatus == 0 {
-            PersistentDebugLogger.shared.log("Download completed successfully", level: .success)
-            await MainActor.run {
-                task.state = .completed
-                task.progress = 100.0
-            }
-        } else if process.terminationStatus == 15 {
-            // 15 is SIGTERM - user cancelled
-            PersistentDebugLogger.shared.log("Download cancelled by user", level: .warning)
-            await MainActor.run {
-                task.state = .cancelled
-            }
-        } else {
-            let errorMsg = "Download failed with exit code: \(process.terminationStatus)"
-            PersistentDebugLogger.shared.log(errorMsg, level: .error)
-            
-            // Try to read any remaining error output
-            let finalErrorData = errorPipe.fileHandleForReading.readDataToEndOfFile()
-            if let finalError = String(data: finalErrorData, encoding: .utf8), !finalError.isEmpty {
-                PersistentDebugLogger.shared.log("Error details", level: .error, details: finalError)
-            }
-            
-            await MainActor.run {
-                task.state = .failed(errorMsg)
-            }
+    /// Finds out what a link points at with a single yt-dlp call. A video comes back with its
+    /// full details, a playlist with a flat list of its entries.
+    func lookUp(_ urlString: String, includePlaylist: Bool, limit: Int) async throws -> LookupResult {
+        let url = sanitizeURL(urlString)
+        guard !url.isEmpty else { throw YTDLPError.processFailed("That is not a valid link.") }
+
+        var arguments = ["--dump-single-json", "--flat-playlist"]
+        arguments += includePlaylist
+            ? ["--yes-playlist", "--playlist-items", "1-\(max(1, limit))"]
+            : ["--no-playlist", "--playlist-items", "1"]
+        arguments += cookieArguments() + [url]
+
+        PersistentDebugLogger.shared.log("Looking up link", level: .info, details: "URL: \(url)")
+        let data = try await runYTDLP(arguments, timeout: 90)
+        return try Self.parseLookup(data)
+    }
+
+    /// Full details for one video. A playlist link yields its first entry.
+    func fetchMetadata(for urlString: String) async throws -> VideoInfo {
+        switch try await lookUp(urlString, includePlaylist: false, limit: 1) {
+        case .video(let info):
+            return info
+        case .playlist(let list):
+            guard let first = list.videos.first else { throw YTDLPError.processFailed("This playlist is empty.") }
+            return first
         }
     }
 
-    // Parse yt-dlp's progress output
-    private func parseProgress(line: String, for task: DownloadTask) {
-        // yt-dlp outputs progress in various formats
-        // We need to parse lines that look like:
-        // "[download]  45.2% of 120.5MiB at 2.5MiB/s ETA 00:30"
-        
-        Task { @MainActor in
-            // Look for percentage
-            if let percentRange = line.range(of: #"(\d+\.?\d*)%"#, options: .regularExpression) {
-                let percentString = String(line[percentRange]).replacingOccurrences(of: "%", with: "")
-                if let percent = Double(percentString) {
-                    task.progress = percent
-                }
-            }
-            
-            // Look for speed
-            if let speedRange = line.range(of: #"at\s+([\d.]+\w+/s)"#, options: .regularExpression) {
-                let speedPart = String(line[speedRange])
-                task.speed = speedPart.replacingOccurrences(of: "at ", with: "")
-            }
-            
-            // Look for ETA
-            if let etaRange = line.range(of: #"ETA\s+([\d:]+)"#, options: .regularExpression) {
-                let etaPart = String(line[etaRange])
-                task.eta = etaPart.replacingOccurrences(of: "ETA ", with: "")
-            }
-            
-            // Check if we're merging
-            if line.contains("[ffmpeg]") || line.contains("Merging") {
-                task.state = .merging
+    static func parseLookup(_ data: Data) throws -> LookupResult {
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw YTDLPError.invalidJSON("yt-dlp did not return JSON")
+        }
+        guard json["_type"] as? String == "playlist" else {
+            do {
+                return .video(try JSONDecoder().decode(VideoInfo.self, from: data))
+            } catch {
+                PersistentDebugLogger.shared.log("Failed to decode metadata", level: .error, details: "\(error)")
+                throw YTDLPError.invalidJSON("\(error)")
             }
         }
-    }
-    
-    // Now the real metadata fetching function
-    // Check if URL is a playlist and get basic info
-    func checkForPlaylist(urlString: String) async throws -> (isPlaylist: Bool, count: Int?) {
-        let ytdlpPath = try getYTDLPPath()
-        
-        PersistentDebugLogger.shared.log("Checking if URL is playlist: \(urlString)", level: .info)
-        
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: ytdlpPath)
-        
-        // Use --dump-single-json with --flat-playlist to get complete playlist info
-        var arguments = [
-            "--dump-single-json",
-            "--flat-playlist"
-        ]
-        
-        // Add cookie support
-        switch preferences.cookieSource {
-        case "safari":
-            arguments.append(contentsOf: ["--cookies-from-browser", "safari"])
-        case "chrome":
-            arguments.append(contentsOf: ["--cookies-from-browser", "chrome"])
-        case "brave":
-            arguments.append(contentsOf: ["--cookies-from-browser", "brave"])
-        case "firefox":
-            arguments.append(contentsOf: ["--cookies-from-browser", "firefox:*.youtube.com,*.googlevideo.com"])
-        case "edge":
-            arguments.append(contentsOf: ["--cookies-from-browser", "edge"])
-        case "file":
-            if let cookiePath = UserDefaults.standard.string(forKey: "cookieFilePath"),
-               let validatedPath = InputValidator.validateCookiePath(cookiePath) {
-                arguments.append(contentsOf: ["--cookies", validatedPath])
-            } else {
-                PersistentDebugLogger.shared.log("Cookie file validation failed", level: .warning)
-            }
-        default:
-            break
-        }
-        
-        arguments.append(urlString)
-        process.arguments = arguments
-        process.environment = ytdlpEnvironment()
 
-        let pipe = Pipe()
-        let errorPipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = errorPipe
-
-        try process.run()
-        let (data, errorData) = Self.drainPipes(output: pipe, error: errorPipe)
-        process.waitUntilExit()
-
-        if process.terminationStatus != 0 {
-            PersistentDebugLogger.shared.log(
-                "Playlist check failed",
-                level: .warning,
-                details: "Exit code: \(process.terminationStatus)\n\(String(data: errorData, encoding: .utf8) ?? "")"
+        let videos = (json["entries"] as? [[String: Any]] ?? []).compactMap { entry -> VideoInfo? in
+            // Private and deleted entries have no title.
+            guard let title = entry["title"] as? String,
+                  let url = entry["url"] as? String ?? entry["webpage_url"] as? String else { return nil }
+            return VideoInfo(
+                title: title,
+                uploader: entry["uploader"] as? String ?? entry["channel"] as? String,
+                duration: entry["duration"] as? Double,
+                webpage_url: url,
+                thumbnail: entry["thumbnail"] as? String
+                    ?? (entry["thumbnails"] as? [[String: Any]])?.last?["url"] as? String,
+                formats: nil,
+                description: entry["description"] as? String,
+                upload_date: entry["upload_date"] as? String,
+                timestamp: entry["timestamp"] as? Double,
+                view_count: entry["view_count"] as? Int,
+                like_count: entry["like_count"] as? Int,
+                channel_id: entry["channel_id"] as? String,
+                uploader_id: entry["uploader_id"] as? String,
+                uploader_url: entry["uploader_url"] as? String
             )
         }
-
-        if let output = String(data: data, encoding: .utf8),
-           let jsonData = output.data(using: .utf8) {
-            do {
-                if let json = try JSONSerialization.jsonObject(with: jsonData) as? [String: Any] {
-                    // Check if it's a playlist by looking at _type field
-                    if let type = json["_type"] as? String, type == "playlist" {
-                        let count = json["playlist_count"] as? Int ?? json["n_entries"] as? Int ?? 0
-                        let title = json["title"] as? String ?? json["playlist_title"] as? String ?? "Untitled Playlist"
-                        PersistentDebugLogger.shared.log("Playlist detected: \(title) with \(count) videos", level: .success)
-                        return (true, count)
-                    }
-                    
-                    // Not a playlist but a single video
-                    if let _ = json["id"] as? String {
-                        PersistentDebugLogger.shared.log("Single video detected", level: .info)
-                        return (false, nil)
-                    }
-                }
-            } catch {
-                PersistentDebugLogger.shared.log("Failed to parse playlist check JSON: \(error)", level: .warning)
-            }
-        }
-        
-        PersistentDebugLogger.shared.log("Not a playlist or single video", level: .info)
-        return (false, nil)
-    }
-    
-    // Fetch full playlist information with all videos
-    func fetchPlaylistInfo(urlString: String, limit: Int? = nil) async throws -> PlaylistConfirmationView.PlaylistInfo {
-        let ytdlpPath = try getYTDLPPath()
-        
-        PersistentDebugLogger.shared.log("Fetching playlist info for: \(urlString)", level: .info)
-        
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: ytdlpPath)
-        
-        var args = [
-            "--dump-single-json",
-            "--flat-playlist"
-        ]
-        
-        // Add playlist range if specified
-        if let limit = limit {
-            args.insert(contentsOf: ["--playlist-items", "1-\(limit)"], at: 0)
-        }
-        
-        // Add cookie support
-        switch preferences.cookieSource {
-        case "safari":
-            args.append(contentsOf: ["--cookies-from-browser", "safari"])
-        case "chrome":
-            args.append(contentsOf: ["--cookies-from-browser", "chrome"])
-        case "brave":
-            args.append(contentsOf: ["--cookies-from-browser", "brave"])
-        case "firefox":
-            args.append(contentsOf: ["--cookies-from-browser", "firefox:*.youtube.com,*.googlevideo.com"])
-        case "edge":
-            args.append(contentsOf: ["--cookies-from-browser", "edge"])
-        case "file":
-            if let cookiePath = UserDefaults.standard.string(forKey: "cookieFilePath"),
-               let validatedPath = InputValidator.validateCookiePath(cookiePath) {
-                args.append(contentsOf: ["--cookies", validatedPath])
-            }
-        default:
-            break
-        }
-        
-        args.append(urlString)
-        process.arguments = args
-        process.environment = ytdlpEnvironment()
-
-        let pipe = Pipe()
-        let errorPipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = errorPipe
-
-        try process.run()
-        let (data, _) = Self.drainPipes(output: pipe, error: errorPipe)
-        process.waitUntilExit()
-
-        var videos: [VideoInfo] = []
-        var playlistTitle = "Unknown Playlist"
-        var playlistUploader: String?
-        var playlistId: String?
-        
-        // Parse single JSON output for playlist
-        if let output = String(data: data, encoding: .utf8),
-           let jsonData = output.data(using: .utf8) {
-            do {
-                if let json = try JSONSerialization.jsonObject(with: jsonData) as? [String: Any] {
-                    // Extract playlist metadata
-                    playlistTitle = json["title"] as? String ?? json["playlist_title"] as? String ?? "Unknown Playlist"
-                    playlistUploader = json["uploader"] as? String ?? json["playlist_uploader"] as? String
-                    playlistId = json["id"] as? String ?? json["playlist_id"] as? String
-                    
-                    // Extract video entries
-                    if let entries = json["entries"] as? [[String: Any]] {
-                        for entry in entries {
-                            if let title = entry["title"] as? String,
-                               let videoId = entry["id"] as? String {
-                                
-                                // Construct URL based on the extractor
-                                let url = entry["url"] as? String ?? 
-                                         entry["webpage_url"] as? String ?? 
-                                         "https://www.youtube.com/watch?v=\(videoId)"
-                                
-                                let videoInfo = VideoInfo(
-                                    title: title,
-                                    uploader: entry["uploader"] as? String ?? entry["channel"] as? String,
-                                    duration: entry["duration"] as? Double,
-                                    webpage_url: url,
-                                    thumbnail: entry["thumbnail"] as? String ?? (entry["thumbnails"] as? [[String: Any]])?.first?["url"] as? String,
-                                    formats: nil,
-                                    description: entry["description"] as? String,
-                                    upload_date: entry["upload_date"] as? String,
-                                    timestamp: entry["timestamp"] as? Double,
-                                    view_count: entry["view_count"] as? Int,
-                                    like_count: entry["like_count"] as? Int,
-                                    channel_id: entry["channel_id"] as? String,
-                                    uploader_id: entry["uploader_id"] as? String,
-                                    uploader_url: entry["uploader_url"] as? String
-                                )
-                                videos.append(videoInfo)
-                            }
-                        }
-                    }
-                }
-            } catch {
-                PersistentDebugLogger.shared.log("Failed to parse playlist JSON: \(error)", level: .error)
-                throw error
-            }
-        }
-        
-        return PlaylistConfirmationView.PlaylistInfo(
-            title: playlistTitle,
-            uploader: playlistUploader,
+        return .playlist(PlaylistConfirmationView.PlaylistInfo(
+            title: json["title"] as? String ?? "Untitled Playlist",
+            uploader: json["uploader"] as? String ?? json["channel"] as? String,
             videoCount: videos.count,
             videos: videos,
-            playlistId: playlistId
-        )
+            playlistId: json["id"] as? String
+        ))
     }
-    
-    func fetchMetadata(for urlString: String) async throws -> VideoInfo {
-        let ytdlpPath = try getYTDLPPath()  // Consistent approach
-        
-        PersistentDebugLogger.shared.log("Fetching metadata for: \(urlString)", level: .info)
-        PersistentDebugLogger.shared.log("Using yt-dlp at: \(ytdlpPath)", level: .info)
-        
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: ytdlpPath)
-        
-        // Process registration removed - handled internally
-        
-        // These arguments tell yt-dlp what we want:
-        // --dump-json: Give us metadata as JSON instead of downloading
-        // --no-playlist: Just this video, not the whole playlist
-        // Warnings are deliberately NOT suppressed. yt-dlp writes them to stderr, so they
-        // cannot corrupt the JSON on stdout, and they carry the only explanation when
-        // YouTube formats are missing (e.g. "No supported JavaScript runtime could be found").
-        var arguments = [
-            "--dump-json",
-            "--no-playlist"
-        ]
-        
-        // Add cookie support for getting high quality formats
-        switch preferences.cookieSource {
-        case "safari":
-            arguments.append(contentsOf: ["--cookies-from-browser", "safari"])
-        case "chrome":
-            arguments.append(contentsOf: ["--cookies-from-browser", "chrome"])
-        case "brave":
-            arguments.append(contentsOf: ["--cookies-from-browser", "brave"])
-        case "firefox":
-            arguments.append(contentsOf: ["--cookies-from-browser", "firefox:*.youtube.com,*.googlevideo.com"])
-        case "edge":
-            arguments.append(contentsOf: ["--cookies-from-browser", "edge"])
-        case "file":
-            if let cookiePath = UserDefaults.standard.string(forKey: "cookieFilePath"),
-               let validatedPath = InputValidator.validateCookiePath(cookiePath) {
-                arguments.append(contentsOf: ["--cookies", validatedPath])
-            } else {
-                PersistentDebugLogger.shared.log("Cookie file validation failed", level: .warning)
-            }
-        default:
-            break // No cookies
-        }
-        
-        // Validate and add the URL at the end
-        let sanitizedURL = sanitizeURL(urlString)
-        guard !sanitizedURL.isEmpty else {
-            throw YTDLPError.processFailed("Invalid URL provided")
-        }
-        arguments.append(sanitizedURL)
-        
-        process.arguments = arguments
-        
-        // Create safe command string for logging (escape special characters)
-        let safeArgs: [String] = process.arguments?.map { arg in
-            // Escape shell special characters for safe logging
-            if arg.contains(" ") || arg.contains("'") || arg.contains("\"") || 
-               arg.contains(";") || arg.contains("&") || arg.contains("|") || 
-               arg.contains("$") || arg.contains("`") {
-                return "'\(arg.replacingOccurrences(of: "'", with: "'\\'\''"))'"
-            } else {
-                return arg
-            }
-        } ?? []
-        _ = "\(ytdlpPath) \(safeArgs.joined(separator: " "))"
-        PersistentDebugLogger.shared.log("Fetching metadata", level: .info, details: "URL: \(sanitizedURL)")
 
-        // Same PATH as the download step, so yt-dlp finds the same JavaScript runtime and
-        // therefore offers the same formats.
-        process.environment = ytdlpEnvironment()
-
-        // Set up pipes for both output and errors
-        let outputPipe = Pipe()
-        let errorPipe = Pipe()
-        process.standardOutput = outputPipe
-        process.standardError = errorPipe  // Capture error messages too
-        
-        // Variables for output data
-        let data: Data
-        let errorData: Data
-        
-        // Run the process with timeout
-        do {
-            try process.run()
-            
-            // Create timeout for metadata fetch (30 seconds should be plenty)
-            let timeoutTask = Task {
-                try await Task.sleep(nanoseconds: 30_000_000_000) // 30 seconds
-                
-                if process.isRunning {
-                    PersistentDebugLogger.shared.log(
-                        "Metadata fetch timed out",
-                        level: .error,
-                        details: "URL: \(urlString)"
-                    )
-                    process.terminate()
-                }
-            }
-            
-            // Read both pipes concurrently BEFORE waiting for exit to prevent a deadlock
-            // with large outputs
-            let drained = Self.drainPipes(output: outputPipe, error: errorPipe)
-            data = drained.output
-            errorData = drained.error
-            
-            // Wait for process to complete
-            await withCheckedContinuation { continuation in
-                DispatchQueue.global().async {
-                    process.waitUntilExit()
-                    continuation.resume()
-                }
-            }
-            
-            // Cancel timeout
-            timeoutTask.cancel()
-            
-            // Process cleanup handled internally
-        } catch {
-            // Process cleanup handled internally
-            throw error
+    /// Runs yt-dlp to completion off the calling thread and returns its standard output.
+    private func runYTDLP(_ arguments: [String], timeout: TimeInterval) async throws -> Data {
+        let result = try await Task.detached(priority: .userInitiated) { [self] in
+            try EngineLocator.run(getYTDLPPath(), arguments, timeout: timeout,
+                                  environment: EngineRegistry.shared.environment())
+        }.value
+        reportYTDLPWarnings(result.error)
+        guard result.status == 0 else {
+            PersistentDebugLogger.shared.log("yt-dlp failed", level: .error, details: "Exit code: \(result.status)\n\(result.error)")
+            throw YTDLPError.processFailed(result.error)
         }
-        
-        // Surface yt-dlp's warnings whether or not the fetch succeeded
-        reportYTDLPWarnings(String(data: errorData, encoding: .utf8) ?? "")
-
-        // Check if yt-dlp succeeded (exit code 0 means success)
-        if process.terminationStatus != 0 {
-            // Something went wrong - let's see what yt-dlp said
-            let errorMessage = String(data: errorData, encoding: .utf8) ?? "Unknown error"
-
-            PersistentDebugLogger.shared.log("Metadata fetch failed", level: .error, details: "Exit code: \(process.terminationStatus)\nyt-dlp: \(Self.cachedYTDLPPath ?? ytdlpPath)\n\(errorMessage)")
-            
-            // Throw an error with the message
-            throw YTDLPError.processFailed(errorMessage)
-        }
-        
-        // Log the size of data received
-        PersistentDebugLogger.shared.log("Received \(data.count) bytes of metadata", level: .info)
-        
-        // Check if we got any data
-        guard !data.isEmpty else {
-            PersistentDebugLogger.shared.log("No data received from yt-dlp", level: .error)
-            throw YTDLPError.invalidJSON("No data received from yt-dlp")
-        }
-        
-        // Try to convert to string first to see what we got
-        if let jsonString = String(data: data, encoding: .utf8) {
-            // Check if it's actually JSON
-            if !jsonString.trimmingCharacters(in: .whitespacesAndNewlines).starts(with: "{") {
-                // Only log when there's an error
-                PersistentDebugLogger.shared.log("Output doesn't look like JSON", level: .error, details: jsonString)
-                throw YTDLPError.invalidJSON("Output is not valid JSON format")
-            }
-            // Removed verbose JSON preview logging for performance
-        }
-        
-        // Try to decode the JSON into our VideoInfo structure
-        do {
-            let videoInfo = try JSONDecoder().decode(VideoInfo.self, from: data)
-            
-            // Success! We got the video information
-            PersistentDebugLogger.shared.log("Successfully parsed: \(videoInfo.title)", level: .success)
-            
-            return videoInfo
-        } catch {
-            // JSON parsing failed - this might mean yt-dlp's output format changed
-            // or the video has properties we haven't accounted for
-            PersistentDebugLogger.shared.log("Failed to decode JSON", level: .error, details: error.localizedDescription)
-            throw YTDLPError.invalidJSON("Failed to parse metadata: \(error.localizedDescription)")
-        }
+        return Data(result.output.utf8)
     }
-    
-    // New download method for queue system - FIXED VERSION
+
+    // MARK: - Downloading
+
     func downloadVideo(url: String, format: VideoFormat?, outputPath: String, downloadTask: QueueDownloadTask) async throws {
         let ytdlpPath = try getYTDLPPath()
         
@@ -974,8 +189,14 @@ class YTDLPService {
         // CRITICAL: Never download playlists, only single videos
         arguments.append("--no-playlist")
         
+        // Merging, embedding and converting all need ffmpeg. Asking for them without it makes
+        // yt-dlp report failure after the file has already been downloaded.
+        let hasFFmpeg = findFFmpeg() != nil
+
         // Handle audio-only downloads
-        if preferences.downloadAudio {
+        if preferences.downloadAudio && !hasFFmpeg {
+            arguments.append(contentsOf: ["-f", "bestaudio/best"])
+        } else if preferences.downloadAudio {
             arguments.append("-x")  // Extract audio
             arguments.append("--audio-format")
             arguments.append(preferences.audioFormat)
@@ -988,14 +209,11 @@ class YTDLPService {
                 let formatArg = Self.formatSelector(for: format)
                 PersistentDebugLogger.shared.log("Format selector", level: .info, details: formatArg)
                 arguments.append(contentsOf: ["-f", formatArg])
-            } else if preferences.defaultVideoQuality != "best" {
-                // Use user's preferred quality, falling back to the best available
-                let height = preferences.defaultVideoQuality.replacingOccurrences(of: "p", with: "")
-                let formatString = "bestvideo[height<=\(height)]+bestaudio/best[height<=\(height)]/bestvideo*+bestaudio/best"
-                arguments.append(contentsOf: ["-f", formatString])
             } else {
-                // Use best quality by default
-                arguments.append(contentsOf: ["-f", "bestvideo+bestaudio/best"])
+                arguments.append(contentsOf: ["-f", QualitySelector.selector(
+                    quality: preferences.defaultVideoQuality,
+                    canMerge: hasFFmpeg
+                )])
             }
         }
         
@@ -1082,7 +300,6 @@ class YTDLPService {
             "--newline",
             "--progress",
             "--verbose",
-            "--no-part",
             "--no-mtime"  // Don't set file modification time (can cause issues)
         ])
         
@@ -1093,17 +310,21 @@ class YTDLPService {
             PersistentDebugLogger.shared.log("FFmpeg not found - features limited", level: .warning, details: "Thumbnail embedding and format merging will not work")
             PersistentDebugLogger.shared.log("WARNING: ffmpeg not found, video/audio merging and thumbnail embedding will fail", level: .warning)
             
-            // Show user alert for missing ffmpeg if not shown before
-            if !hasShownFFmpegAlert {
-                hasShownFFmpegAlert = true
+            if !Self.hasReportedMissingFFmpeg {
+                Self.hasReportedMissingFFmpeg = true
                 Task { @MainActor in
-                    showFFmpegMissingAlert()
+                    AppNotificationCenter.shared.addNotification(
+                        type: .dependency,
+                        title: "ffmpeg is missing",
+                        message: "Downloads continue, but at lower quality on sites that keep video and audio separate. " +
+                            "Open Preferences > Engine to install it."
+                    )
                 }
             }
         }
         
         // Only set merge format for video downloads
-        if !preferences.downloadAudio {
+        if !preferences.downloadAudio && hasFFmpeg {
             arguments.append(contentsOf: ["--merge-output-format", "mp4"])
         }
         
@@ -1123,7 +344,7 @@ class YTDLPService {
         }
         
         // Handle thumbnails
-        if preferences.embedThumbnail {
+        if preferences.embedThumbnail && hasFFmpeg {
             // Embed thumbnail in the video file
             arguments.append("--embed-thumbnail")
             // Also write thumbnail separately for history
@@ -1134,48 +355,15 @@ class YTDLPService {
         }
         
         // Add metadata
-        arguments.append("--add-metadata")
+        if hasFFmpeg { arguments.append("--add-metadata") }
         
         // Embed subtitles if requested
-        if preferences.embedSubtitles {
+        if preferences.embedSubtitles && hasFFmpeg {
             arguments.append("--embed-subs")
             arguments.append(contentsOf: ["--sub-langs", preferences.subtitleLanguages])
         }
         
-        // Handle cookies if configured
-        // Note: Browsers need to be closed for cookie extraction to work
-        // We'll try to extract cookies but continue without them if it fails
-        switch preferences.cookieSource {
-        case "safari":
-            arguments.append(contentsOf: ["--cookies-from-browser", "safari"])
-            PersistentDebugLogger.shared.log("Using Safari cookies", level: .info)
-        case "chrome":
-            arguments.append(contentsOf: ["--cookies-from-browser", "chrome"])
-            PersistentDebugLogger.shared.log("Using Chrome cookies", level: .info)
-        case "brave":
-            arguments.append(contentsOf: ["--cookies-from-browser", "brave"])
-            PersistentDebugLogger.shared.log("Using Brave cookies", level: .info)
-        case "firefox":
-            // Firefox often has many cookies which can cause HTTP 413 errors
-            // Add domain filtering to reduce cookie count
-            arguments.append(contentsOf: ["--cookies-from-browser", "firefox:*.youtube.com,*.googlevideo.com"])
-            PersistentDebugLogger.shared.log("Using Firefox cookies (filtered for YouTube domains)", level: .info)
-        case "edge":
-            arguments.append(contentsOf: ["--cookies-from-browser", "edge"])
-            PersistentDebugLogger.shared.log("Using Edge cookies", level: .info)
-        case "file":
-            if let cookiePath = UserDefaults.standard.string(forKey: "cookieFilePath"),
-               let validatedPath = InputValidator.validateCookiePath(cookiePath) {
-                arguments.append(contentsOf: ["--cookies", validatedPath])
-                PersistentDebugLogger.shared.log("Using cookie file: \(validatedPath)", level: .info)
-            } else {
-                PersistentDebugLogger.shared.log("Cookie file validation failed", level: .warning)
-            }
-        case "none":
-            break // No cookies
-        default:
-            PersistentDebugLogger.shared.log("Unknown cookie source: \(preferences.cookieSource)", level: .warning)
-        }
+        arguments += cookieArguments()
         
         // Validate and add the URL last
         let sanitizedURL = sanitizeURL(url)
@@ -1206,7 +394,7 @@ class YTDLPService {
         PersistentDebugLogger.shared.log("Starting download", level: .info, details: "URL: \(sanitizedURL)")
         
         // Same PATH as every other yt-dlp call (Homebrew, Deno, etc.)
-        process.environment = ytdlpEnvironment()
+        process.environment = EngineRegistry.shared.environment()
         
         // Set up pipes
         let outputPipe = Pipe()
@@ -1214,7 +402,8 @@ class YTDLPService {
         process.standardOutput = outputPipe
         process.standardError = errorPipe
         
-        // Read output with smart filtering
+        let lastError = LastError()
+
         outputPipe.fileHandleForReading.readabilityHandler = { handle in
             let data = handle.availableData
             guard !data.isEmpty else { return }
@@ -1226,10 +415,6 @@ class YTDLPService {
                         // Always handle errors and warnings
                         if trimmed.contains("ERROR") {
                             PersistentDebugLogger.shared.log("Download error", level: .error, details: trimmed)
-                            Task { @MainActor in
-                                downloadTask.downloadStatus = "Error"
-                                downloadTask.status = .failed
-                            }
                         } else if trimmed.contains("WARNING") {
                             PersistentDebugLogger.shared.log("Download warning", level: .warning, details: trimmed)
                         }
@@ -1384,14 +569,8 @@ class YTDLPService {
                         else if trimmed.contains("ERROR") || trimmed.contains("error:") {
                             PersistentDebugLogger.shared.log("Error", level: .error, details: trimmed)
                             
-                            // Check for format not available error
-                            if trimmed.contains("Requested format is not available") || 
-                               trimmed.contains("requested format not available") {
-                                Task { @MainActor in
-                                    downloadTask.errorMessage = "Format not available - selecting alternative"
-                                    // Trigger format fallback
-                                    await self.handleFormatError(for: downloadTask, url: url, outputPath: outputPath)
-                                }
+                            if let range = trimmed.range(of: "ERROR: ") {
+                                lastError.text = String(trimmed[range.upperBound...])
                             }
                         }
                         // Always log warnings
@@ -1452,8 +631,13 @@ class YTDLPService {
             throw error
         }
         
-        // Wait for completion
-        process.waitUntilExit()
+        // Wait for completion without tying up one of Swift's few concurrency threads
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global().async {
+                process.waitUntilExit()
+                continuation.resume()
+            }
+        }
         
         // Clean up handlers
         outputPipe.fileHandleForReading.readabilityHandler = nil
@@ -1565,135 +749,11 @@ class YTDLPService {
             }
             
             await MainActor.run {
+                // DownloadQueue sets the status: only it knows whether the user stopped this
                 downloadTask.downloadStatus = "Failed"
-                downloadTask.status = .failed
             }
             
-            throw YTDLPError.processFailed(errorMsg)
-        }
-    }
-    
-    // Handle format not available error by finding alternative format
-    private func handleFormatError(for downloadTask: QueueDownloadTask, url: String, outputPath: String) async {
-        PersistentDebugLogger.shared.log("Handling format error", level: .warning, details: "Fetching available formats")
-        
-        do {
-            // Fetch available formats for this video
-            let info = try await fetchMetadata(for: url)
-            
-            guard let formats = info.formats, !formats.isEmpty else {
-                await MainActor.run {
-                    downloadTask.errorMessage = "No formats available"
-                    downloadTask.status = .failed
-                }
-                return
-            }
-            
-            // Check if we should use manual selection
-            if preferences.preferManualFormatSelection && preferences.autoSelectFallbackFormat {
-                // Mark for manual selection - the UI will handle showing the dialog
-                await MainActor.run {
-                    downloadTask.errorMessage = "Format not available - please select manually"
-                    downloadTask.status = .failed
-                    // Store formats for later selection
-                    downloadTask.videoInfo.formats = formats
-                }
-                return
-            }
-            
-            // Try to find a suitable alternative format automatically
-            var alternativeFormat: VideoFormat?
-            
-            if preferences.autoSelectFallbackFormat {
-                if let originalFormat = downloadTask.format {
-                    // Try to find similar format
-                    alternativeFormat = findAlternativeFormat(
-                        original: originalFormat,
-                        available: formats,
-                        preferAudio: preferences.downloadAudio
-                    )
-                }
-                
-                // If no alternative based on original, use best available
-                if alternativeFormat == nil {
-                    if preferences.downloadAudio {
-                        // Get best audio format
-                        alternativeFormat = formats.filter { 
-                            $0.acodec != nil && $0.acodec != "none" && 
-                            ($0.vcodec == nil || $0.vcodec == "none")
-                        }.sorted { ($0.abr ?? 0) > ($1.abr ?? 0) }.first
-                    } else {
-                        // Get best video format with respect to quality limits
-                        let maxHeight = preferences.fallbackToLowerQuality ? preferences.maxFallbackQuality : 9999
-                        alternativeFormat = formats.filter { 
-                            $0.vcodec != nil && $0.vcodec != "none" &&
-                            ($0.height ?? 0) <= maxHeight
-                        }.sorted { ($0.height ?? 0) > ($1.height ?? 0) }.first
-                    }
-                }
-            }
-            
-            if let format = alternativeFormat {
-                await MainActor.run {
-                    downloadTask.format = format
-                    downloadTask.errorMessage = "Using alternative format: \(format.qualityLabel)"
-                    downloadTask.status = .waiting
-                    
-                    PersistentDebugLogger.shared.log(
-                        "Format fallback", 
-                        level: .info, 
-                        details: "Selected alternative: \(format.format_id) - \(format.qualityLabel)"
-                    )
-                    
-                    PersistentDebugLogger.shared.log(
-                        "Automatic format fallback",
-                        level: .info,
-                        details: "Original format unavailable, using: \(format.qualityLabel)"
-                    )
-                }
-                
-                // Retry download with new format
-                // Note: This will be handled by the queue retry mechanism
-            } else {
-                await MainActor.run {
-                    downloadTask.errorMessage = "No suitable format found - manual selection required"
-                    downloadTask.status = .failed
-                }
-            }
-        } catch {
-            PersistentDebugLogger.shared.log("Failed to fetch formats", level: .error, details: error.localizedDescription)
-            await MainActor.run {
-                downloadTask.errorMessage = "Failed to fetch alternative formats"
-                downloadTask.status = .failed
-            }
-        }
-    }
-    
-    // Find alternative format similar to original
-    private func findAlternativeFormat(original: VideoFormat, available: [VideoFormat], preferAudio: Bool) -> VideoFormat? {
-        if preferAudio || (original.vcodec == nil || original.vcodec == "none") {
-            // Audio format - find similar quality
-            let targetBitrate = original.abr ?? 128
-            return available
-                .filter { 
-                    $0.acodec != nil && $0.acodec != "none" && 
-                    ($0.vcodec == nil || $0.vcodec == "none")
-                }
-                .min { format1, format2 in
-                    let diff1 = abs((format1.abr ?? 0) - targetBitrate)
-                    let diff2 = abs((format2.abr ?? 0) - targetBitrate)
-                    return diff1 < diff2
-                }
-        } else {
-            // Video format - find similar resolution
-            let targetHeight = original.height ?? 720
-            return available
-                .filter { $0.vcodec != nil && $0.vcodec != "none" }
-                .min { format1, format2 in
-                    let diff1 = abs((format1.height ?? 0) - targetHeight)
-                    let diff2 = abs((format2.height ?? 0) - targetHeight)
-                    return diff1 < diff2
-                }
+            throw YTDLPError.processFailed(lastError.text ?? errorMsg)
         }
     }
     
@@ -1724,7 +784,7 @@ class YTDLPService {
         
         // Run ffmpeg conversion
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: preferences.resolvedFfmpegPath)
+        process.executableURL = URL(fileURLWithPath: (findFFmpeg() ?? "/usr/bin/false"))
         
         var args = ["-i", filePath.path]
         
@@ -1855,7 +915,7 @@ class YTDLPService {
     func extractAudio(from filePath: URL, for downloadTask: QueueDownloadTask) {
         guard preferences.enableAudioExtraction else { return }
         
-        let ffmpegPath = preferences.resolvedFfmpegPath
+        let ffmpegPath = (findFFmpeg() ?? "/usr/bin/false")
         guard FileManager.default.fileExists(atPath: ffmpegPath) else {
             PersistentDebugLogger.shared.log("ffmpeg not found for audio extraction", level: .warning)
             return
@@ -2038,30 +1098,10 @@ class YTDLPService {
             "--no-playlist"
         ]
         
-        // Add cookie support if configured
-        switch preferences.cookieSource {
-        case "safari":
-            args.append(contentsOf: ["--cookies-from-browser", "safari"])
-        case "chrome":
-            args.append(contentsOf: ["--cookies-from-browser", "chrome"])
-        case "brave":
-            args.append(contentsOf: ["--cookies-from-browser", "brave"])
-        case "firefox":
-            args.append(contentsOf: ["--cookies-from-browser", "firefox:*.youtube.com,*.googlevideo.com"])
-        case "edge":
-            args.append(contentsOf: ["--cookies-from-browser", "edge"])
-        case "file":
-            if let cookiePath = UserDefaults.standard.string(forKey: "cookieFilePath"),
-               let validatedPath = InputValidator.validateCookiePath(cookiePath) {
-                args.append(contentsOf: ["--cookies", validatedPath])
-            }
-        default:
-            break
-        }
-        
+        args += cookieArguments()
         args.append(url)
         process.arguments = args
-        process.environment = ytdlpEnvironment()
+        process.environment = EngineRegistry.shared.environment()
 
         let pipe = Pipe()
         process.standardOutput = pipe
@@ -2160,37 +1200,6 @@ class YTDLPService {
         return InputValidator.validateFilename(filename)
     }
     
-    // Show alert for missing ffmpeg
-    @MainActor
-    private func showFFmpegMissingAlert() {
-        let alert = NSAlert()
-        alert.messageText = "FFmpeg Not Found"
-        alert.informativeText = """
-FFmpeg is not installed on your system. This means:
-        
-• Thumbnail embedding will not work
-• Audio/video merging may fail for some formats
-• Post-processing features are unavailable
-        
-You can install FFmpeg using Homebrew:
-brew install ffmpeg
-        
-Do you want to continue downloading anyway?
-"""
-        alert.alertStyle = .warning
-        alert.addButton(withTitle: "Continue Without FFmpeg")
-        alert.addButton(withTitle: "Cancel Download")
-        alert.icon = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: nil)
-        
-        let response = alert.runModal()
-        if response == .alertSecondButtonReturn {
-            // User chose to cancel - we could implement cancellation logic here
-            // For now, just log it
-            PersistentDebugLogger.shared.log("User cancelled due to missing ffmpeg", level: .info)
-        } else {
-            PersistentDebugLogger.shared.log("User chose to continue without ffmpeg", level: .info)
-        }
-    }
 }
 
 // Enum for different errors that can occur
@@ -2206,16 +1215,37 @@ enum YTDLPError: LocalizedError {
         case .invalidJSON:
             return "Unable to process video information. The video may be unavailable or restricted."
         case .processFailed(let details):
-            // Check for common error patterns
-            if details.lowercased().contains("private") || details.lowercased().contains("unavailable") {
-                return "This video is private or unavailable."
-            } else if details.lowercased().contains("age") || details.lowercased().contains("sign in") {
-                return "This video requires authentication. Please check your browser cookies settings."
-            } else if details.lowercased().contains("format") {
-                return "The requested video format is not available."
-            } else {
-                return "Download failed. Please check the URL and try again."
-            }
+            return Self.readable(details)
         }
+    }
+
+    /// yt-dlp's own reason, shortened, with advice only where the cause is unmistakable.
+    /// Matching loose words is unsafe: "format" occurs in "information" and "age" in
+    /// "webpage", so unrelated failures used to be reported as missing formats or logins.
+    static func readable(_ details: String) -> String {
+        let errors = details.split(whereSeparator: \.isNewline).filter { $0.contains("ERROR:") }
+        var reason = String(errors.last ?? details.split(whereSeparator: \.isNewline).last ?? "")
+        if let range = reason.range(of: "ERROR: ") { reason = String(reason[range.upperBound...]) }
+        if let range = reason.range(of: "; please report this issue") { reason = String(reason[..<range.lowerBound]) }
+        reason = String(reason.trimmingCharacters(in: .whitespaces).prefix(300))
+
+        if reason.contains("Requested format is not available") {
+            return "yt-dlp was offered no usable formats. This usually means yt-dlp or Deno is out of date; check Preferences > Engine."
+        }
+        if reason.contains("Sign in to confirm") || reason.contains("--cookies-from-browser") {
+            return "The site wants you to be signed in. Choose your browser under Cookies in Preferences. (\(reason))"
+        }
+        return reason.isEmpty ? "yt-dlp stopped without giving a reason. See Dev Tools for the log." : reason
+
+    }
+}
+
+/// The last error line yt-dlp printed, written from the pipe's reader thread.
+private final class LastError: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: String?
+    var text: String? {
+        get { lock.withLock { value } }
+        set { lock.withLock { value = newValue } }
     }
 }
