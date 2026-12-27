@@ -23,6 +23,7 @@ jobs:
           - { name: build-intel, runner: macos-26-intel }
 
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
 
     steps:
     - uses: actions/checkout@v4
