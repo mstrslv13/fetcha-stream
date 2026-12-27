@@ -42,7 +42,7 @@
          <BuildableReference
             BuildableIdentifier = "primary"
             BlueprintIdentifier = "F8522F062E588C4300B30F2A"
-            BuildableName = "yt-dlp-MAX.app"
+            BuildableName = "FetchaStream.app"
             BlueprintName = "yt-dlp-MAX"
             ReferencedContainer = "container:yt-dlp-MAX.xcodeproj">
          </BuildableReference>
@@ -58,7 +58,7 @@
          <BuildableReference
             BuildableIdentifier = "primary"
             BlueprintIdentifier = "F8522F062E588C4300B30F2A"
-            BuildableName = "yt-dlp-MAX.app"
+            BuildableName = "FetchaStream.app"
             BlueprintName = "yt-dlp-MAX"
             ReferencedContainer = "container:yt-dlp-MAX.xcodeproj">
          </BuildableReference>

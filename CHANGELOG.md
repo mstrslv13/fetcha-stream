@@ -2,7 +2,7 @@
 
 All notable changes to Fetcha Stream will be documented in this file.
 
-## [1.4.0] - Unreleased
+## [1.4.0] - 2026-12-27
 
 ### Added
 - One engine layer for yt-dlp, Deno and ffmpeg. The status bar, Preferences > Engine and setup show version, origin, location, progress and recent changes.
@@ -28,6 +28,13 @@ All notable changes to Fetcha Stream will be documented in this file.
 - The "Lowest Quality" setting produced an invalid request.
 - Without ffmpeg, a finished download was reported as failed.
 - Several menu items did nothing.
+
+### Not carried over from 1.3.3
+The source of the released 1.3.3 was not available, so these features are missing for now:
+- The queue is not restored after quitting.
+- The Solarized Light theme.
+- Proxy settings.
+- The Option-key shortcuts. The menus show the current ones.
 
 ### Removed
 - About 25 source files that nothing used, and the format-fallback settings, which the new format selection makes unnecessary.
