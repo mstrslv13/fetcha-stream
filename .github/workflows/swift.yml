@@ -1,5 +1,7 @@
-# This workflow will build a Swift project
-# For more information see: https://docs.github.com/en/actions/automating-builds-and-tests/building-and-testing-swift
+# Builds the macOS app with Xcode.
+# This repository is an Xcode project (yt-dlp-MAX.xcodeproj), not a Swift package,
+# so Swift Package Manager commands (swift build / swift test) cannot build it.
+# The project's test targets currently contain no test sources, so there is no test step.
 
 name: Swift
 
@@ -11,12 +13,85 @@ on:
 
 jobs:
   build:
+    name: ${{ matrix.name }}
+    # Deno and ffmpeg are different downloads on Intel and Apple silicon, so both are tested.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: build, runner: macos-latest }
+          - { name: build-intel, runner: macos-26-intel }
 
-    runs-on: macos-latest
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
 
     steps:
     - uses: actions/checkout@v4
-    - name: Build
-      run: swift build -v
-    - name: Run tests
-      run: swift test -v
+    - name: Show Xcode version
+      run: xcodebuild -version
+    # The same script that makes a release, with an ad hoc signature and no notarization
+    - name: Build and package the app
+      run: scripts/release.sh --test
+
+    - uses: actions/upload-artifact@v4
+      with:
+        name: Fetcha-Test-${{ matrix.name }}
+        path: build/FetchaStream_*.dmg
+
+    - name: Check the engine
+      run: |
+        swiftc -o "$RUNNER_TEMP/engine-check" \
+          yt-dlp-MAX/Services/Engine/EngineTool.swift \
+          yt-dlp-MAX/Services/Engine/EngineLocator.swift \
+          yt-dlp-MAX/Services/Engine/EngineInstaller.swift \
+          yt-dlp-MAX/Services/Engine/QualitySelector.swift \
+          yt-dlp-MAX/Services/LinkFinder.swift \
+          ci/EngineCheck/main.swift
+        mkdir "$RUNNER_TEMP/www"
+        head -c 3000000 /dev/urandom > "$RUNNER_TEMP/www/clip.mp4"
+        python3 -m http.server 8765 --bind 127.0.0.1 --directory "$RUNNER_TEMP/www" &
+        sleep 2
+        "$RUNNER_TEMP/engine-check" http://127.0.0.1:8765/clip.mp4 \
+          "$(shasum -a 256 "$RUNNER_TEMP/www/clip.mp4" | cut -d' ' -f1)"
+
+        # Separate video and audio, as YouTube serves them, merged with the installed ffmpeg
+        engine="$HOME/Library/Application Support/fetcha.stream/engine"
+        ffmpeg=$(ls -d "$engine"/ffmpeg/*/ffmpeg)
+        ytdlp=$(ls "$engine"/yt-dlp/*/yt-dlp_macos)
+        cd "$RUNNER_TEMP/www"
+        "$ffmpeg" -v error -f lavfi -i testsrc=d=6:s=640x360 -f lavfi -i sine=d=6 \
+          -c:v libx264 -pix_fmt yuv420p -c:a aac -f dash stream.mpd
+        PATH=/usr/bin:/bin "$ytdlp" -f 'bestvideo*+bestaudio/best' --merge-output-format mp4 \
+          --ffmpeg-location "$ffmpeg" -o "$RUNNER_TEMP/merged.%(ext)s" http://127.0.0.1:8765/stream.mpd
+        PATH=/usr/bin:/bin "$ytdlp" -x --audio-format mp3 \
+          --ffmpeg-location "$ffmpeg" -o "$RUNNER_TEMP/sound.%(ext)s" http://127.0.0.1:8765/stream.mpd
+        probe="$(dirname "$ffmpeg")/ffprobe"
+        test "$("$probe" -v error -show_entries stream=codec_type -of csv=p=0 "$RUNNER_TEMP/merged.mp4" | sort | xargs)" = "audio video"
+        test "$("$probe" -v error -show_entries stream=codec_name -of csv=p=0 "$RUNNER_TEMP/sound.mp3" | xargs)" = "mp3"
+        echo "ok   merged video with audio and extracted an MP3"
+
+    - name: Install from the disk image and launch
+      run: |
+        hdiutil attach -nobrowse -mountpoint "$RUNNER_TEMP/dmg" build/FetchaStream_*.dmg
+        ditto "$RUNNER_TEMP/dmg/FetchaStream.app" /Applications/FetchaStream.app
+        defaults write com.github.mstrslv13.fetcha-stream HasCompletedOnboarding -bool true
+        /Applications/FetchaStream.app/Contents/MacOS/FetchaStream &
+        app=$!
+        sleep 25
+        kill -0 $app
+        screencapture -x "$RUNNER_TEMP/main.png" || true
+        kill $app
+        defaults delete com.github.mstrslv13.fetcha-stream HasCompletedOnboarding
+        /Applications/FetchaStream.app/Contents/MacOS/FetchaStream &
+        app=$!
+        sleep 20
+        kill -0 $app
+        screencapture -x "$RUNNER_TEMP/setup.png" || true
+        kill $app
+
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: screenshots-${{ matrix.name }}
+        path: ${{ runner.temp }}/*.png
+        if-no-files-found: ignore

@@ -223,13 +223,7 @@ struct BugReportView: View {
             info += "macOS: \(ProcessInfo.processInfo.operatingSystemVersionString)\n"
             info += "Architecture: \(getArchitecture())\n"
             
-            // Check dependencies
-            Task {
-                let deps = await OnboardingCoordinator.shared.checkDependencies()
-                info += "yt-dlp: \(deps.ytdlp.isInstalled ? "✓ \(deps.ytdlp.version ?? "")" : "✗")\n"
-                info += "ffmpeg: \(deps.ffmpeg.isInstalled ? "✓ \(deps.ffmpeg.version ?? "")" : "✗")\n"
-                info += "Homebrew: \(deps.homebrew.isInstalled ? "✓ \(deps.homebrew.version ?? "")" : "✗")\n"
-            }
+            info += EngineManager.shared.report + "\n"
         }
         
         if includeLogs {
@@ -278,15 +272,7 @@ struct BugReportView: View {
             
             """
             
-            // Add dependency status
-            let deps = await OnboardingCoordinator.shared.checkDependencies()
-            report += """
-            ## Dependencies
-            - yt-dlp: \(deps.ytdlp.isInstalled ? "✓ Installed (v\(deps.ytdlp.version ?? "unknown"))" : "✗ Not installed")
-            - ffmpeg: \(deps.ffmpeg.isInstalled ? "✓ Installed (v\(deps.ffmpeg.version ?? "unknown"))" : "✗ Not installed")
-            - Homebrew: \(deps.homebrew.isInstalled ? "✓ Installed (v\(deps.homebrew.version ?? "unknown"))" : "✗ Not installed")
-            
-            """
+            report += "## Engine\n\(EngineManager.shared.report)\n\n"
         }
         
         if includeLogs {

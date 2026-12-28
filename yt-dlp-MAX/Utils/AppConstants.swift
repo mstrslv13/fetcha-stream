@@ -12,7 +12,7 @@ struct AppConstants {
     
     /// The current app version from the bundle
     static var appVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.3.0"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.4.0"
     }
     
     /// The current build number from the bundle
@@ -34,7 +34,7 @@ struct AppConstants {
     // MARK: - Support
     
     static let supportEmail = "dev@fetcha.stream"
-    static let githubIssuesURL = "https://github.com/mstrslv13/fetcha/issues"
+    static let githubIssuesURL = "https://github.com/mstrslv13/fetcha-stream/issues"
     static let buyMeCoffeeURL = "https://buymeacoffee.com/mstrslva"
     
     // MARK: - Feature Flags

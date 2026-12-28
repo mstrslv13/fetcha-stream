@@ -147,7 +147,6 @@ struct QueueItemRow: View {
     let queue: DownloadQueue  // PERFORMANCE FIX: Don't observe queue, only item
     let isSelected: Bool
     @State private var showingFormatPicker = false
-    @State private var showingFormatError = false
     // PERFORMANCE FIX: Access preferences statically instead of observing
     private var preferences: AppPreferences { AppPreferences.shared }
     
@@ -350,8 +349,8 @@ struct QueueItemRow: View {
             
             Divider()
             
-            // Change Format (only for waiting items)
-            if item.status == .waiting {
+            // Change Format (needs the list of formats, which playlist entries do not have)
+            if item.status == .waiting || item.status == .failed, item.videoInfo.formats?.isEmpty == false {
                 Button(action: {
                     showingFormatPicker = true
                 }) {
@@ -382,17 +381,6 @@ struct QueueItemRow: View {
                     queue.retryDownload(item)
                 }) {
                     Label("Retry Download", systemImage: "arrow.clockwise")
-                }
-                
-                // If format error, show option to select different format
-                if let error = item.errorMessage, 
-                   (error.contains("format") || error.contains("Format") || 
-                    error.contains("manual selection required")) {
-                    Button(action: {
-                        showingFormatError = true
-                    }) {
-                        Label("Select Different Format", systemImage: "slider.horizontal.3")
-                    }
                 }
             }
             
@@ -469,31 +457,8 @@ struct QueueItemRow: View {
                 }
             }
         }
-        .onChange(of: item.errorMessage) { oldValue, newValue in
-            // Automatically show format picker if manual selection is required
-            if let error = newValue,
-               preferences.preferManualFormatSelection && 
-               (error.contains("please select manually") || 
-                error.contains("manual selection required")) {
-                showingFormatError = true
-            }
-        }
         .sheet(isPresented: $showingFormatPicker) {
-            FormatPickerSheet(item: item)
-        }
-        .sheet(isPresented: $showingFormatError) {
-            FormatErrorDialog(
-                videoInfo: item.videoInfo,
-                availableFormats: item.videoInfo.formats ?? [],
-                selectedFormat: Binding(
-                    get: { item.format },
-                    set: { newFormat in
-                        if let format = newFormat {
-                            queue.retryWithFormat(item, format: format)
-                        }
-                    }
-                )
-            )
+            FormatPickerSheet(item: item, queue: queue)
         }
     }
 }
@@ -501,6 +466,7 @@ struct QueueItemRow: View {
 // Format picker sheet for changing video format
 struct FormatPickerSheet: View {
     let item: QueueDownloadTask
+    let queue: DownloadQueue
     @Environment(\.dismiss) var dismiss
     @ObservedObject private var themeManager = ThemeManager.shared
     @State private var selectedFormat: VideoFormat?
@@ -575,6 +541,8 @@ struct FormatPickerSheet: View {
                 Button("Apply") {
                     if let format = selectedFormat {
                         item.format = format
+                        // For a failed download, choosing a format means trying again
+                        queue.retryWithFormat(item, format: format)
                     }
                     dismiss()
                 }

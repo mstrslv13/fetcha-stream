@@ -2,6 +2,43 @@
 
 All notable changes to Fetcha Stream will be documented in this file.
 
+## [1.4.0] - 2026-12-27
+
+### Added
+- One engine layer for yt-dlp, Deno and ffmpeg. The status bar, Preferences > Engine and setup show version, origin, location, progress and recent changes.
+- Fetcha downloads yt-dlp and Deno from their official releases and ffmpeg from Martin Riedl's builds, checks the SHA-256 checksum (and, for ffmpeg, the publisher's Apple signature), test-runs them, and uses the newest working copy on the Mac.
+- Several links can be pasted at once, and links can be dropped on the window.
+- Quality and Audio Only are chosen beside the link field.
+
+### Changed
+- Homebrew is no longer needed. Setup is a single page and no longer installs it or asks for an administrator password.
+- The window opens with only the link field and the queue. History and details have visible buttons.
+- Copying is noticed within half a second. On macOS 15.4 and later, Fetcha asks macOS whether the clipboard looks like a link before reading it.
+- A link is looked up with one yt-dlp call instead of two or three.
+- yt-dlp and ffmpeg are no longer bundled. The bundled yt-dlp was from August 2025, and the bundled ffmpeg needed one exact Homebrew version.
+- The sandbox build setting is off, as in the released 1.3.3 app. A sandboxed build could not maintain its own tools.
+
+### Fixed
+- "Requested format is not available" was shown for unrelated errors, because any message containing the letters "format" (as in "information") matched. The actual reason is shown now.
+- Automatic downloads used the best single-file format, which is often low resolution. They now follow the chosen quality.
+- The Homebrew update check could never report an update, and the automatic-update switches did nothing.
+- Pausing marked a download as failed, and resuming could leave a truncated file marked complete.
+- Firefox cookies were requested with an invalid profile name.
+- Links containing `;`, `|` or `$` were cut short.
+- The "Lowest Quality" setting produced an invalid request.
+- Without ffmpeg, a finished download was reported as failed.
+- Several menu items did nothing.
+
+### Not carried over from 1.3.3
+The source of the released 1.3.3 was not available, so these features are missing for now:
+- The queue is not restored after quitting.
+- The Solarized Light theme.
+- Proxy settings.
+- The Option-key shortcuts. The menus show the current ones.
+
+### Removed
+- About 25 source files that nothing used, and the format-fallback settings, which the new format selection makes unnecessary.
+
 ## [1.2.1] - 2025-09-15
 
 **v1.2.1**: Onboarding & Detection improvements
